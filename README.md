@@ -84,7 +84,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 # 仅导出全量 DEX 特征库（dex_index.db）
 ./run.sh <workspace_dir> --dex-export
 
-# 只刷新实机可达性后重新分析
+# 只刷新实机可达性并重跑依赖可达服务的阶段（Java AIDL + Native + 后处理）
 ./run.sh <workspace_dir> --probe-only
 
 # 只采集

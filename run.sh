@@ -31,7 +31,8 @@ Workflow Modes:
   --analyze-only, --skip-collect
                           Skip collection phase, run Java/Native/Post analyzers only.
   --collect-only          Run firmware collection only, skip analysis phases.
-  --probe-only            Only refresh accessible_services.txt on device, then run analyzers.
+  --probe-only            Only refresh accessible_services.txt on device, then re-run
+                          service-accessibility-dependent stages (Java AIDL, Native, Post).
   --dex-export            Export full DEX feature database (dex_index.db) only (combine with
                           --analyze-only to run both).
 
@@ -174,16 +175,21 @@ if [ -z "$WORKSPACE" ]; then
     exit 1
 fi
 
-if [ "$DEX_EXPORT_FLAG" = true ] && [ "$ANALYZE_ONLY" = false ]; then
+if [ "$DEX_EXPORT_FLAG" = true ] && [ "$ANALYZE_ONLY" = false ] && [ "$COLLECT_MODE" != "probe_only" ]; then
     COLLECT_MODE="skip"
     SKIP_JAVA=true
     SKIP_NATIVE=true
     SKIP_POST=true
     RUN_DEX_EXPORT=true
+elif [ "$COLLECT_MODE" = "probe_only" ]; then
+    SKIP_COMPONENTS=true
+    RUN_DEX_EXPORT="$DEX_EXPORT_FLAG"
 elif [ "$ANALYZE_ONLY" = true ] && [ "$DEX_EXPORT_FLAG" = false ]; then
     RUN_DEX_EXPORT=false
-elif [ "$COMPONENTS_ONLY" = true ] || [ "$AIDL_ONLY" = true ] || [ "$ANALYSIS_MODE" = "collect_only" ]; then
-    RUN_DEX_EXPORT=false
+elif [ "$COMPONENTS_ONLY" = true ] || [ "$AIDL_ONLY" = true ] || [ "$ANALYSIS_MODE" = "collect_only" ] \
+        || [ "$SKIP_COMPONENTS" = true ] || [ "$SKIP_JAVA" = true ] \
+        || [ "$SKIP_NATIVE" = true ] || [ "$SKIP_POST" = true ]; then
+    RUN_DEX_EXPORT="$DEX_EXPORT_FLAG"
 fi
 
 mkdir -p "$WORKSPACE"
