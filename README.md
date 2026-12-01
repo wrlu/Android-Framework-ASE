@@ -100,7 +100,6 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 | `-d, --device <serial>` | 指定 adb 设备 |
 | `-s / -3` | 仅系统包 / 仅第三方应用 |
 | `--ase-apk <path>` | 指定 AttackSurfaceExplorer APK |
-| `--components-only` / `--aidl-only` | 只跑组件或只跑 Java AIDL |
 | `--ignore-registered` | 输出全部 AIDL，不按 `service_list.txt` 过滤 |
 | `--skip-components` / `--skip-java` / `--skip-native` / `--skip-post` | 跳过对应阶段 |
 

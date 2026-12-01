@@ -108,7 +108,7 @@ flowchart TD
 ## 4. 核心模块架构详解
 
 ### 4.1 编排入口：`run.sh`
-- 统一串联采集与各分析阶段，支持 `--collect-only`、`--analyze-only`、`--probe-only`、`--components-only`、`--aidl-only` 以及各阶段跳过开关。
+- 统一串联采集与各分析阶段，支持 `--collect-only`、`--analyze-only`、`--probe-only`、`--dex-export` 以及各阶段跳过开关。
 - 自动检测 adb 设备、按需触发 `java_analyzer` JAR 构建，保证开箱即用。
 
 ### 4.2 采集与探测：`collector`

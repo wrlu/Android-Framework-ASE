@@ -43,8 +43,6 @@ Collector Options:
   --ase-apk <path>        Path to custom AttackSurfaceExplorer APK.
 
 Analyzer Options:
-  --components-only       Run component accessibility analysis only (skip AIDL, Native, Post).
-  --aidl-only             Run AIDL analysis only (skip Components).
   --ignore-registered     Do not filter by service_list.txt; output all discovered AIDL services.
   --skip-components       Skip component accessibility analysis.
   --skip-java             Skip Java analysis (components and Java AIDL).
@@ -73,8 +71,6 @@ ASE_APK=""
 COLLECT_MODE="full"       # full, probe_only, skip
 ANALYSIS_MODE="full"      # full, collect_only
 IGNORE_REGISTERED=false
-COMPONENTS_ONLY=false
-AIDL_ONLY=false
 SKIP_COMPONENTS=false
 SKIP_JAVA=false
 SKIP_NATIVE=false
@@ -124,16 +120,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --ignore-registered)
             IGNORE_REGISTERED=true
-            shift
-            ;;
-        --components-only)
-            COMPONENTS_ONLY=true
-            SKIP_NATIVE=true
-            SKIP_POST=true
-            shift
-            ;;
-        --aidl-only)
-            AIDL_ONLY=true
             shift
             ;;
         --skip-components)
@@ -186,7 +172,7 @@ elif [ "$COLLECT_MODE" = "probe_only" ]; then
     RUN_DEX_EXPORT="$DEX_EXPORT_FLAG"
 elif [ "$ANALYZE_ONLY" = true ] && [ "$DEX_EXPORT_FLAG" = false ]; then
     RUN_DEX_EXPORT=false
-elif [ "$COMPONENTS_ONLY" = true ] || [ "$AIDL_ONLY" = true ] || [ "$ANALYSIS_MODE" = "collect_only" ] \
+elif [ "$ANALYSIS_MODE" = "collect_only" ] \
         || [ "$SKIP_COMPONENTS" = true ] || [ "$SKIP_JAVA" = true ] \
         || [ "$SKIP_NATIVE" = true ] || [ "$SKIP_POST" = true ]; then
     RUN_DEX_EXPORT="$DEX_EXPORT_FLAG"
@@ -273,9 +259,7 @@ if [ "$SKIP_JAVA" = false ]; then
     fi
 
     JAVA_ARGS=("$WORKSPACE")
-    if [ "$COMPONENTS_ONLY" = true ]; then
-        JAVA_ARGS+=(--components)
-    elif [ "$AIDL_ONLY" = true ] || [ "$SKIP_COMPONENTS" = true ]; then
+    if [ "$SKIP_COMPONENTS" = true ]; then
         JAVA_ARGS+=(--aidl)
     fi
 
@@ -289,7 +273,7 @@ fi
 # ==============================================================================
 # Phase 3: Native Analyzer
 # ==============================================================================
-if [ "$SKIP_NATIVE" = false ] && [ "$COMPONENTS_ONLY" = false ]; then
+if [ "$SKIP_NATIVE" = false ]; then
     echo
     echo -e "${GREEN}${BOLD}============================================================${NC}"
     echo -e "${GREEN}${BOLD}[ASE] Phase 3/4: Native AIDL Analysis (native_analyzer)${NC}"
@@ -306,7 +290,7 @@ fi
 # ==============================================================================
 # Phase 4: Post Analyzer
 # ==============================================================================
-if [ "$SKIP_POST" = false ] && [ "$COMPONENTS_ONLY" = false ]; then
+if [ "$SKIP_POST" = false ]; then
     echo
     echo -e "${GREEN}${BOLD}============================================================${NC}"
     echo -e "${GREEN}${BOLD}[ASE] Phase 4/4: Reconciliation & Gap Analysis (post_analyzer)${NC}"
