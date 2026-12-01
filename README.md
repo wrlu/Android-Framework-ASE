@@ -87,7 +87,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 # 只刷新实机可达性并重跑依赖可达服务的阶段（Java AIDL + Native + 后处理）
 ./run.sh <workspace_dir> --probe-only
 
-# 只采集
+# 只采集固件（跳过实机探针与离线分析）
 ./run.sh <workspace_dir> --collect-only
 ```
 

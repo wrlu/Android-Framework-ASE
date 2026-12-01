@@ -462,26 +462,15 @@ def dump_permissions_policy_xml(device, workspace):
                        os.path.join(perms_dir, name))
 
 
-BAR_WIDTH = 30
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from common.progress import show_progress as _show_progress
+
 
 def show_progress(now, total, msg):
-    if total == 0:
-        return
-    p = min((now * 100) // total, 100)
-    filled = (p * BAR_WIDTH) // 100
-    if filled == 0:
-        bar = '>' + ' ' * (BAR_WIDTH - 1)
-    elif filled >= BAR_WIDTH:
-        bar = '=' * BAR_WIDTH
-    else:
-        bar = '=' * (filled - 1) + '>' + ' ' * (BAR_WIDTH - filled)
-    if sys.stderr.isatty():
-        sys.stderr.write('\r\033[K[%s] %3d%% %s' % (bar, p, msg))
-        sys.stderr.flush()
-        if now >= total:
-            sys.stderr.write('\n')
-    else:
-        logger.info('[%s] %3d%% %s', bar, p, msg)
+    _show_progress(now, total, msg, log_fn=logger.info)
 
 
 def gen_jadx_project_file(packages_dir):
@@ -645,27 +634,27 @@ def dump_accessible_services(device, workspace, ase_apk=None):
     resolved_apk = resolve_ase_apk(ase_apk)
     if not resolved_apk or not os.path.isfile(resolved_apk):
         logger.warning('ASE APK not found (skip accessible_services.txt)')
-        return
+        return False
     logger.info('Install AttackSurfaceExplorer APK (overwrite): %s', resolved_apk)
     r = device.install(resolved_apk)
     if r.returncode != 0:
         logger.warning('Failed to install ASE APK (skip accessible_services.txt): %s',
                        r.stderr.decode('ascii', 'ignore').strip())
-        return
+        return False
 
     output = device.shell('content', 'query', '--uri', ASE_PROVIDER_URI)
     if not output or b'Row:' not in output:
         logger.warning('No accessible result from AttackSurfaceExplorer '
                        '(skip accessible_services.txt)')
-        return
+        return False
     with open(os.path.join(workspace, 'accessible_services.txt'), 'wb') as f:
         f.write(output)
+    return True
 
 
-def run_metadata_commands(device, workspace, ase_apk):
+def run_metadata_commands(device, workspace):
     with open(os.path.join(workspace, 'service_list.txt'), 'wb') as f:
         f.write(device.shell_with_root('service', 'list'))
-    dump_accessible_services(device, workspace, ase_apk)
     with open(os.path.join(workspace, 'lshal.txt'), 'wb') as f:
         f.write(device.shell_with_root('lshal'))
     with open(os.path.join(workspace, 'netstat.txt'), 'wb') as f:
@@ -727,6 +716,8 @@ def main():
                                          '(default: auto-build/reuse app/build/outputs/apk/release/app-release.apk).')
     parser.add_argument('--probe-only', action='store_true',
                         help='Only run the binder service accessibility probe and generate accessible_services.txt.')
+    parser.add_argument('--skip-probe', action='store_true',
+                        help='Skip the binder service accessibility probe (do not install/query AttackSurfaceExplorer).')
     parser.add_argument('--apex-only', action='store_true',
                         help='Only dump APEX packages and generate apex_index.csv.')
     exclusive_group = parser.add_mutually_exclusive_group()
@@ -753,7 +744,12 @@ def main():
 
     if args.probe_only:
         logger.info('[Probe] Run binder service probe only')
-        dump_accessible_services(device, workspace, ase_apk)
+        probe_ok = dump_accessible_services(device, workspace, ase_apk)
+        if not probe_ok:
+            logger.error('Failed to obtain accessible_services.txt from AttackSurfaceExplorer. '
+                         'Please ensure the device is unlocked and retry with: '
+                         'python3 collect.py -o %s --probe-only (or ./run.sh %s --probe-only)',
+                         workspace, workspace)
         logger.info('Done')
         return
 
@@ -763,6 +759,7 @@ def main():
         logger.info('Done')
         return
 
+    probe_ok = True
     try:
         logger.info('[Task 1] Dump Android framework & Apps')
         dump_packages(device, workspace, pkg_filter_mode)
@@ -780,10 +777,17 @@ def main():
         dump_selinux_policy(device, workspace)
         dump_init_scripts(device, workspace)
         logger.info('[Task 4] Run useful commands')
-        run_metadata_commands(device, workspace, ase_apk)
+        run_metadata_commands(device, workspace)
+        if not args.skip_probe:
+            logger.info('[Task 5] Probe accessible binder services')
+            probe_ok = dump_accessible_services(device, workspace, ase_apk)
     finally:
         cleanup_tmp(device)
 
+    if not args.skip_probe and not probe_ok:
+        logger.error('Failed to obtain accessible_services.txt from AttackSurfaceExplorer. '
+                     'Please ensure the device is unlocked and retry with: '
+                     './run.sh %s --probe-only', workspace)
     logger.info('Done')
 
 

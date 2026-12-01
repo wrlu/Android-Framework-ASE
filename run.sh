@@ -5,6 +5,7 @@
 #
 set -euo pipefail
 
+{
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${PYTHON:-python3}"
 
@@ -30,7 +31,7 @@ Workflow Modes:
   (default)               Full pipeline: collect, analyze, and export dex_index.db.
   --analyze-only, --skip-collect
                           Skip collection phase, run Java/Native/Post analyzers only.
-  --collect-only          Run firmware collection only, skip analysis phases.
+  --collect-only          Run firmware collection only (skip probe and analysis phases).
   --probe-only            Only refresh accessible_services.txt on device, then re-run
                           service-accessibility-dependent stages (Java AIDL, Native, Post).
   --dex-export            Export full DEX feature database (dex_index.db) only (combine with
@@ -78,6 +79,7 @@ SKIP_POST=false
 ANALYZE_ONLY=false
 DEX_EXPORT_FLAG=false
 RUN_DEX_EXPORT=true
+PROBE_FAILED=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -213,9 +215,27 @@ if [ "$COLLECT_MODE" != "skip" ]; then
         [ -n "$PKG_FILTER" ] && COLLECT_ARGS+=("$PKG_FILTER")
         [ -n "$ASE_APK" ] && COLLECT_ARGS+=(--ase-apk "$ASE_APK")
         [ "$COLLECT_MODE" = "probe_only" ] && COLLECT_ARGS+=(--probe-only)
+        [ "$ANALYSIS_MODE" = "collect_only" ] && COLLECT_ARGS+=(--skip-probe)
+
+        ACC_FILE="$WORKSPACE/accessible_services.txt"
+        BEFORE_ACC_MTIME=""
+        if [ -f "$ACC_FILE" ]; then
+            BEFORE_ACC_MTIME="$(stat -f %m "$ACC_FILE" 2>/dev/null || stat -c %Y "$ACC_FILE" 2>/dev/null || true)"
+        fi
 
         echo -e "${BLUE}[*] Running collector on device...${NC}"
         "$PYTHON" "$SCRIPT_DIR/collector/collect.py" "${COLLECT_ARGS[@]}"
+
+        if [ "$PKG_FILTER" != "-3" ] && [ "$ANALYSIS_MODE" != "collect_only" ]; then
+            AFTER_ACC_MTIME=""
+            if [ -f "$ACC_FILE" ]; then
+                AFTER_ACC_MTIME="$(stat -f %m "$ACC_FILE" 2>/dev/null || stat -c %Y "$ACC_FILE" 2>/dev/null || true)"
+            fi
+            if [ ! -s "$ACC_FILE" ] || ! grep -q "Row:" "$ACC_FILE" \
+                    || { [ -n "$BEFORE_ACC_MTIME" ] && [ "$BEFORE_ACC_MTIME" = "$AFTER_ACC_MTIME" ]; }; then
+                PROBE_FAILED=true
+            fi
+        fi
     else
         if [ "$COLLECT_MODE" = "probe_only" ]; then
             echo -e "${RED}Error: --probe-only specified, but no adb device detected.${NC}" >&2
@@ -240,6 +260,12 @@ if [ "$ANALYSIS_MODE" = "collect_only" ]; then
     echo -e "${GREEN}${BOLD}[ASE] Collection Completed Successfully!${NC}"
     echo -e "${GREEN}${BOLD}============================================================${NC}"
     echo -e "${BOLD}Dump directory:${NC} $WORKSPACE"
+    if [ "$PROBE_FAILED" = true ]; then
+        echo >&2
+        echo -e "${RED}${BOLD}[ERROR] Failed to obtain accessible_services.txt from AttackSurfaceExplorer.${NC}" >&2
+        echo -e "${RED}        Please unlock the device / verify ASE APK permissions, then re-run:${NC}" >&2
+        echo -e "${RED}          ./run.sh \"$WORKSPACE\" --probe-only${NC}" >&2
+    fi
     exit 0
 fi
 
@@ -328,4 +354,11 @@ echo -e "${BOLD}Output artifacts:${NC}"
 [ -f "$WORKSPACE/accessible_native_aidl.txt" ] && echo -e "  - Accessible Native AIDL:$WORKSPACE/accessible_native_aidl.txt"
 [ -f "$WORKSPACE/unresolved_accessible_services.txt" ] && echo -e "  - Unresolved Blindspots: $WORKSPACE/unresolved_accessible_services.txt"
 [ -f "$WORKSPACE/dex_index.db" ] && echo -e "  - DEX Feature DB:        $WORKSPACE/dex_index.db"
+if [ "$PROBE_FAILED" = true ]; then
+    echo >&2
+    echo -e "${RED}${BOLD}[ERROR] Failed to obtain accessible_services.txt from AttackSurfaceExplorer.${NC}" >&2
+    echo -e "${RED}        Please unlock the device / verify ASE APK permissions, then re-run:${NC}" >&2
+    echo -e "${RED}          ./run.sh \"$WORKSPACE\" --probe-only${NC}" >&2
+fi
 echo
+}

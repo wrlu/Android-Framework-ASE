@@ -770,6 +770,17 @@ def load_accessible_services(workspace, name_to_desc):
     return by_desc
 
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from common.progress import show_progress as _show_progress
+
+
+def show_progress(now, total, msg):
+    _show_progress(now, total, msg, log_fn=logger.info, non_tty_interval=100)
+
+
 def analyze(workspace, ignore_registered):
     workspace = Path(workspace).resolve()
 
@@ -797,7 +808,7 @@ def analyze(workspace, ignore_registered):
     total = len(elf_files)
     for i, so_path in enumerate(elf_files, 1):
         rel_path = str(so_path.relative_to(workspace))
-        logger.info('[%d/%d] %s', i, total, rel_path)
+        show_progress(i, total, rel_path)
 
         results, symbols = scan_so(so_path, registered)
         if results:
