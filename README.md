@@ -91,7 +91,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 ./run.sh <workspace_dir> --collect-only
 ```
 
-`run.sh` 会自动检测设备、按需构建 Java Analyzer JAR，并依序执行各阶段。
+`run.sh`（Windows 下使用同参数的 `run.bat`）会自动检测设备、按需构建 Java Analyzer JAR，并依序执行各阶段。
 
 ### 常用选项
 
@@ -154,7 +154,8 @@ python3 AttackSurfaceExplorer/runner.py \
 
 ```text
 .
-├── run.sh                    # 一键全流程
+├── run.sh                    # 一键全流程（macOS/Linux）
+├── run.bat                   # 一键全流程（Windows）
 ├── collector/                # 固件采集 + BinderProber
 ├── java_analyzer/            # 组件权限 + Java AIDL + 类差异 helper
 ├── native_analyzer/          # Native AIDL 扫描
