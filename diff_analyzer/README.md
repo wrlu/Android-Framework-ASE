@@ -36,24 +36,14 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump> --ignore-missing
 
 ## 输入与前置条件
 
-两个目录都应是已完成 `collector`、`java_analyzer`、`native_analyzer`、`post_analyzer` 的 ASE dump。
+两个目录都应是已完成 `collector`、`java_analyzer`（含 `--dex-export` 生成 `dex_index.db`）、`native_analyzer`、`post_analyzer` 的 ASE dump。
 
-类级方法体检测依赖 `java_analyzer` 构建的 helper：
-
-```bash
-cd java_analyzer && ./gradlew shadowJar
-# 产物：build/libs/analyzer-1.0.0-all.jar
-```
-
-默认 `-Xmx4g`，可用环境变量调整：
-
-```bash
-ASE_CLASS_DIFF_XMX=8g python3 diff_analyzer/diff.py <baseline> <candidate>
-```
+类级与方法体差异直接通过 Python 标准库 `sqlite3` 读取双侧 `<dump>/dex_index.db`（无需在 diff 时启动 JVM 或重新解析 APK/JAR）。
 
 ### 缺失产物策略
 
-默认情况下，任一侧缺少所请求区段所需的产物会直接报错退出（exit 2），避免把“没跑分析”误判为“组件/接口全删”：
+- **`dex_index.db` 为强依赖**：任一侧缺失或为空时直接报错退出（exit 2）并提示先执行 `./run.sh <dump> --dex-export`，**不能通过 `--ignore-missing` 跳过**（避免将缺失索引误判为方法体未变）。
+- 其他产物缺失时默认同样报错退出（exit 2），避免把“没跑分析”误判为“组件/接口全删”：
 
 - 空文件按缺失处理；
 - APEX 还会用 `apex_index.csv` 校验模块是否真正落盘；

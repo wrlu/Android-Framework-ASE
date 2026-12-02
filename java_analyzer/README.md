@@ -1,8 +1,6 @@
 # java_analyzer
 
-Java 层静态分析模块：扫描 APK / framework jar / Mainline JAR，输出组件权限清单与 Java AIDL 接口清单。
-
-同时包含 `net.wrlu.android.ase.classdiff.ClassDiffMain`（dexlib2），由 `diff_analyzer` 调用，用于比较组件类与 Binder impl 类的方法体。
+Java 层静态分析模块：扫描 APK / framework jar / Mainline JAR，输出组件权限清单、Java AIDL 接口清单，并导出全量 DEX 特征库 `dex_index.db`（供 `diff_analyzer` 与跨固件全量分析使用）。
 
 ---
 
@@ -127,17 +125,7 @@ android.app.ILocaleManager.getApplicationLocales(java.lang.String, int):android.
   - `methods`：逐方法 `exact_body_hash`
   - `class_strings`：高区分度字符串常量（长度 `>= 6` 且非纯数字）倒排哈希表
   - `call_edges`：类级跨类调用边 `(caller_class_id, callee_sym_id)`（排除自环与标准库）
-
----
-
-## 类差异 helper（供 diff_analyzer 使用）
-
-- 入口：`net.wrlu.android.ase.classdiff.ClassDiffMain`
-- 依赖：`com.android.tools.smali:smali-dexlib2`
-- 用途：对 APK、`packages/android/*.jar`、APEX `javalib/*.jar` 中的类做逐方法规范化指纹比较与 `{impl, enclosing}` 调用图传播
-- 只比较方法体：归一化指令（归并宽度变体、跳过 `nop`/寄存器间 `move*`）、规范化引用（合成符号及非标准库 R8 短混淆符号）、字面量（资源 ID 归一化为 `#RES`）、分支/switch/try-catch；不比较字段、注解、继承关系、debug 信息、地址与寄存器
-- 输出类级变化（含薄壳内部类的外部类补盲）、Binder 侧 `changed_methods` 以及组件侧 `entrypoint_changed`
-- 通过 `diff_analyzer` 自动调用；默认 `-Xmx4g`，可用 `ASE_CLASS_DIFF_XMX` 调整
+- 指纹引擎（`DexFingerprint`）：过滤 `nop` / 寄存器间 `move*`、归并 DEX 指令宽度变体、归一化合成符号与非标准库 R8 短混淆符号、将 Android 资源 ID 归一化为 `#RES`；直接支撑 `diff_analyzer` 的类级/方法级差异分析。
 
 ---
 

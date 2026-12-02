@@ -40,8 +40,7 @@ flowchart TD
     end
 
     subgraph Phase4["Phase 4: 增量差异 / 动态验证 / 检索"]
-        DiffAn["diff_analyzer/diff.py"]
-        ClassDiff["ClassDiffMain\n(dexlib2 字节码比对)"]
+        DiffAn["diff_analyzer/diff.py\n(直接读 dex_index.db)"]
         Runner["AttackSurfaceExplorer/runner.py\n(:runner 隔离进程)"]
         Shell["ase_shell/ase_shell.py"]
     end
@@ -62,7 +61,6 @@ flowchart TD
 
     Raw --> DiffAn
     StaticOut --> DiffAn
-    DiffAn <-->|request/response JSON| ClassDiff
     DiffAn --> DiffOut
 
     PostOut -.->|高价值目标| Runner
@@ -148,7 +146,7 @@ flowchart TD
 读取 `accessible_services.txt`、`accessible_service_aidl.txt`、`accessible_native_aidl.txt` 执行差集对账，输出实机可达但静态未还原出 AIDL 的盲区服务（标记 `no_aidl_matched` 或 `empty_descriptor`），并在终端打印覆盖率汇总。
 
 ### 4.6 双固件差异分析：`diff_analyzer`
-采用 **Python 主控编排（`diff.py`） + Java 字节码比对 Helper（`ClassDiffMain`）** 两段式结构，默认原子写入 `<candidate>/diff.json`（`schema_version: 3`）：
+纯 Python 实现（`diff.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db` 完成类级/方法级差异分析（无需启动 JVM 重解析 APK/JAR），默认原子写入 `<candidate>/diff.json`（`schema_version: 3`）：
 
 - **Fail-Closed 产物校验**：任一侧缺失所需产物（含空文件、未落盘的 APEX 模块、非探针格式的 `accessible_services.txt`）默认报错退出（exit 2）；仅显式 `--ignore-missing` 时继续并标记 `unavailable`。
 - **APK SHA256 运行期剪枝**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；不对 `framework/*.jar` 与 APEX `javalib` 做哈希。

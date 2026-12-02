@@ -24,10 +24,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
+import sqlite3
 import sys
-import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -1099,12 +1097,305 @@ def diff_apex(dump_a, dump_b):
 
 
 # --------------------------------------------------------------------------- #
-# Bytecode class diff (component classes / Binder Impl classes)
+# Bytecode class diff backed by dex_index.db (SQLite)
 # --------------------------------------------------------------------------- #
 
-CLASS_DIFF_ENTRY = 'net.wrlu.android.ase.classdiff.ClassDiffMain'
-CLASS_DIFF_JAR = (Path(__file__).resolve().parent.parent
-                  / 'java_analyzer' / 'build' / 'libs' / 'analyzer-1.0.0-all.jar')
+COMPONENT_ENTRYPOINTS = {
+    'activity': frozenset({'onCreate', 'onNewIntent', 'onActivityResult', 'onStart', 'onResume'}),
+    'service': frozenset({
+        'onCreate', 'onStartCommand', 'onStart', 'onBind', 'onRebind',
+        'onHandleIntent', 'onHandleWork', 'onStartJob', 'onStopJob',
+    }),
+    'receiver': frozenset({'onReceive'}),
+    'provider': frozenset({
+        'onCreate', 'query', 'insert', 'bulkInsert', 'update', 'delete', 'call',
+        'openFile', 'openAssetFile', 'openTypedAssetFile', 'getType', 'applyBatch',
+    }),
+}
+
+STDLIB_PREFIXES = (
+    'java/', 'javax/', 'kotlin/', 'kotlinx/', 'dalvik/',
+    'org/json/', 'org/w3c/', 'org/xml/',
+)
+
+
+def _is_stdlib_desc(desc):
+    if not desc or not desc.startswith('L') or not desc.endswith(';'):
+        return False
+    inner = desc[1:-1]
+    return inner.startswith(STDLIB_PREFIXES)
+
+
+def _is_trackable_binder_super(desc):
+    if not desc or not desc.startswith('L') or not desc.endswith(';'):
+        return False
+    if desc in ('Ljava/lang/Object;', 'Landroid/os/Binder;') or desc.endswith('$Stub;'):
+        return False
+    return not _is_stdlib_desc(desc)
+
+
+def _desc_to_dotted(desc):
+    if not desc:
+        return ''
+    value = desc[1:-1] if desc.startswith('L') and desc.endswith(';') else desc
+    return value.replace('/', '.').replace('$', '.')
+
+
+def _desc_to_raw_name(desc):
+    if not desc:
+        return ''
+    value = desc[1:-1] if desc.startswith('L') and desc.endswith(';') else desc
+    return value.replace('/', '.')
+
+
+def _enclosing_descs(desc):
+    """Return enclosing DEX descriptors from innermost to outermost."""
+    if not desc or not desc.startswith('L') or not desc.endswith(';') or '$' not in desc:
+        return []
+    internal = desc[1:-1]
+    out = []
+    idx = internal.rfind('$')
+    while idx > 0:
+        prefix = internal[:idx]
+        out.append('L' + prefix + ';')
+        idx = prefix.rfind('$')
+    return out
+
+
+class DexDbIndex:
+    """Read-only SQLite wrapper over <dump>/dex_index.db for class/method diff."""
+
+    def __init__(self, db_path):
+        self.db_path = Path(db_path)
+        self.conn = sqlite3.connect(f'file:{self.db_path}?mode=ro', uri=True)
+        self.containers_by_id = {}
+        self.container_id_by_path = {}
+        self.package_container_ids = {}
+        self.jar_container_ids = []
+        for cid, rel_path, pkg, kind in self.conn.execute(
+                'SELECT id, rel_path, package, kind FROM containers'):
+            self.containers_by_id[cid] = (rel_path, pkg, kind)
+            self.container_id_by_path[rel_path] = cid
+            if kind == 'apk' and pkg:
+                self.package_container_ids.setdefault(pkg, []).append(cid)
+            elif kind in ('framework_jar', 'apex_jar'):
+                self.jar_container_ids.append(cid)
+        self._container_cache = {}
+        self._jar_classes = None
+        self._desc_cache = {}
+        self._methods_cache = {}
+        self._callees_cache = {}
+
+    def close(self):
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+
+    def _load_container(self, cid):
+        cached = self._container_cache.get(cid)
+        if cached is not None:
+            return cached
+        rel_path = self.containers_by_id[cid][0]
+        mapping = {}
+        for row_id, dex_entry, desc, super_desc, exact_hash in self.conn.execute(
+                'SELECT id, dex_entry, desc, super_desc, exact_hash '
+                'FROM classes WHERE container_id = ?', (cid,)):
+            key = _desc_to_dotted(desc)
+            if key not in mapping:
+                mapping[key] = {
+                    'id': row_id,
+                    'container_id': cid,
+                    'container': f'{rel_path}!{dex_entry}',
+                    'desc': desc,
+                    'super_desc': super_desc,
+                    'exact_hash': exact_hash,
+                }
+        self._container_cache[cid] = mapping
+        return mapping
+
+    def _ensure_jars(self):
+        if self._jar_classes is not None:
+            return self._jar_classes
+        mapping = {}
+        for cid in self.jar_container_ids:
+            rel_path = self.containers_by_id[cid][0]
+            for row_id, dex_entry, desc, super_desc, exact_hash in self.conn.execute(
+                    'SELECT id, dex_entry, desc, super_desc, exact_hash '
+                    'FROM classes WHERE container_id = ?', (cid,)):
+                key = _desc_to_dotted(desc)
+                if key not in mapping:
+                    mapping[key] = {
+                        'id': row_id,
+                        'container_id': cid,
+                        'container': f'{rel_path}!{dex_entry}',
+                        'desc': desc,
+                        'super_desc': super_desc,
+                        'exact_hash': exact_hash,
+                    }
+        self._jar_classes = mapping
+        return mapping
+
+    def _resolve_by_package_prefix(self, class_name, key):
+        parts = class_name.replace('$', '.').split('.')
+        for count in range(len(parts) - 1, 1, -1):
+            pkg = '.'.join(parts[:count])
+            for cid in self.package_container_ids.get(pkg, ()):
+                hit = self._load_container(cid).get(key)
+                if hit is not None:
+                    return hit
+        return None
+
+    def resolve_component(self, target):
+        class_name = target['className']
+        key = class_name.replace('$', '.')
+        apk_hint = target.get('apkHint') or ''
+        if apk_hint:
+            cid = self.container_id_by_path.get(apk_hint)
+            if cid is not None:
+                hit = self._load_container(cid).get(key)
+                if hit is not None:
+                    return hit
+        pkg = target.get('package') or ''
+        if pkg:
+            for cid in self.package_container_ids.get(pkg, ()):
+                hit = self._load_container(cid).get(key)
+                if hit is not None:
+                    return hit
+        hit = self._ensure_jars().get(key)
+        if hit is not None:
+            return hit
+        return self._resolve_by_package_prefix(class_name, key)
+
+    def resolve_binder(self, class_name):
+        key = class_name.replace('$', '.')
+        hit = self._ensure_jars().get(key)
+        if hit is not None:
+            return hit
+        return self._resolve_by_package_prefix(class_name, key)
+
+    def resolve_by_desc(self, desc, hint_container_id=None):
+        cache_key = (desc, hint_container_id)
+        if cache_key in self._desc_cache:
+            return self._desc_cache[cache_key]
+        rows = self.conn.execute(
+            'SELECT id, container_id, dex_entry, desc, super_desc, exact_hash '
+            'FROM classes WHERE desc = ?', (desc,)).fetchall()
+        chosen = None
+        if rows:
+            if hint_container_id is not None:
+                for r in rows:
+                    if r[1] == hint_container_id:
+                        chosen = r
+                        break
+            if chosen is None:
+                chosen = rows[0]
+        if chosen is None:
+            self._desc_cache[cache_key] = None
+            return None
+        cid = chosen[1]
+        rel_path = self.containers_by_id.get(cid, ('', '', ''))[0]
+        hit = {
+            'id': chosen[0],
+            'container_id': cid,
+            'container': f'{rel_path}!{chosen[2]}',
+            'desc': chosen[3],
+            'super_desc': chosen[4],
+            'exact_hash': chosen[5],
+        }
+        self._desc_cache[cache_key] = hit
+        return hit
+
+    def get_methods(self, class_id):
+        cached = self._methods_cache.get(class_id)
+        if cached is not None:
+            return cached
+        mapping = {}
+        for name, proto, exact_body_hash in self.conn.execute(
+                'SELECT name, proto, exact_body_hash FROM methods WHERE class_id = ?',
+                (class_id,)):
+            mapping[f'{name}{proto}'] = exact_body_hash
+        self._methods_cache[class_id] = mapping
+        return mapping
+
+    def get_callees(self, class_id):
+        cached = self._callees_cache.get(class_id)
+        if cached is not None:
+            return cached
+        callees = {
+            row[0] for row in self.conn.execute(
+                'SELECT s.desc FROM call_edges e '
+                'JOIN symbols s ON e.callee_sym_id = s.id '
+                'WHERE e.caller_class_id = ?', (class_id,))
+        }
+        self._callees_cache[class_id] = callees
+        return callees
+
+
+def _diff_method_keys(methods_a, methods_b):
+    """Return set of changed/added method keys in B compared to A."""
+    changed = set()
+    for key, hb in methods_b.items():
+        if methods_a.get(key) != hb:
+            changed.add(key)
+    return changed
+
+
+def _component_entrypoint_changed(component_type, idx_a, idx_b, comp_a, comp_b, enclosing_pair):
+    entrypoints = COMPONENT_ENTRYPOINTS.get(component_type)
+    if not entrypoints:
+        return False
+    ma = idx_a.get_methods(comp_a['id'])
+    mb = idx_b.get_methods(comp_b['id'])
+    for key, hb in mb.items():
+        name = key.split('(', 1)[0]
+        if name in entrypoints and ma.get(key) != hb:
+            return True
+    if enclosing_pair is not None:
+        # Thin-shell inner component referencing a changed enclosing class:
+        # treat as entrypoint_changed if it defines any framework entrypoint.
+        for key in mb:
+            if key.split('(', 1)[0] in entrypoints:
+                return True
+    return False
+
+
+def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super_pairs):
+    ma = idx_a.get_methods(impl_a['id'])
+    mb = idx_b.get_methods(impl_b['id'])
+    affected = set()
+    defined_in_child = set(mb)
+
+    for key in _diff_method_keys(ma, mb):
+        if not key.startswith(('<init>(', '<clinit>(')):
+            affected.add(key)
+
+    # Enclosing-class propagation: match thin-shell impl methods whose name changed in enclosing.
+    if enclosing_pairs:
+        changed_enclosing_names = set()
+        for ea, eb in enclosing_pairs:
+            ema = idx_a.get_methods(ea['id'])
+            emb = idx_b.get_methods(eb['id'])
+            for key in _diff_method_keys(ema, emb):
+                changed_enclosing_names.add(key.split('(', 1)[0])
+        if changed_enclosing_names:
+            for key in mb:
+                if key.startswith(('<init>(', '<clinit>(')):
+                    continue
+                if key.split('(', 1)[0] in changed_enclosing_names:
+                    affected.add(key)
+
+    # Superclass propagation: non-overridden AIDL methods changed in custom superclasses.
+    for sa, sb in super_pairs:
+        sma = idx_a.get_methods(sa['id'])
+        smb = idx_b.get_methods(sb['id'])
+        for key in _diff_method_keys(sma, smb):
+            if key in defined_in_child or key.startswith(('<init>(', '<clinit>(')):
+                continue
+            defined_in_child.add(key)
+            affected.add(key)
+
+    return sorted(affected)
 
 
 def load_component_targets(dump):
@@ -1144,7 +1435,7 @@ def load_service_impls(dump):
 
 
 def diff_bytecode(baseline, candidate, components_result=None):
-    """Compare component classes and Binder Impl classes between two dumps."""
+    """Compare component classes and Binder Impl classes via dex_index.db."""
     result = {
         'available': False,
         'error': None,
@@ -1154,13 +1445,11 @@ def diff_bytecode(baseline, candidate, components_result=None):
     if not (baseline / 'all_comp.json').is_file() or not (candidate / 'all_comp.json').is_file():
         result['error'] = 'all_comp.json missing'
         return result
-
-    java = shutil.which('java')
-    if not java:
-        result['error'] = 'java not found'
-        return result
-    if not CLASS_DIFF_JAR.is_file():
-        result['error'] = f'analyzer jar not found: {CLASS_DIFF_JAR}'
+    db_a = baseline / 'dex_index.db'
+    db_b = candidate / 'dex_index.db'
+    if not db_a.is_file() or not db_b.is_file():
+        missing_side = 'baseline' if not db_a.is_file() else 'candidate'
+        result['error'] = f'dex_index.db missing on {missing_side} (run --dex-export first)'
         return result
 
     baseline_components = load_component_targets(baseline)
@@ -1214,47 +1503,180 @@ def diff_bytecode(baseline, candidate, components_result=None):
 
     baseline_impls = load_service_impls(baseline)
     candidate_impls = load_service_impls(candidate)
-    binder_impl = [
-        {'className': name, 'inBaseline': True, 'inCandidate': True}
-        for name in sorted(baseline_impls | candidate_impls)
-    ]
+    binder_impl_names = sorted(baseline_impls | candidate_impls)
 
-    request = {
-        'baselineRoot': str(baseline),
-        'candidateRoot': str(candidate),
-        'body': True,
-        'components': [
-            {key: value for key, value in item.items() if key != 'score'}
-            for item in targets.values()
-        ],
-        'binderImpl': binder_impl,
+    comp_section = {
+        'total': 0, 'resolved': 0,
+        'changed_count': 0, 'added_count': 0, 'removed_count': 0,
+        'changed': [], 'added': [], 'removed': [], 'unresolved': [],
+    }
+    binder_section = {
+        'total': 0, 'resolved': 0,
+        'changed_count': 0, 'added_count': 0, 'removed_count': 0,
+        'changed': [], 'added': [], 'removed': [], 'unresolved': [],
     }
 
-    xmx = os.environ.get('ASE_CLASS_DIFF_XMX', '4g')
-    with tempfile.TemporaryDirectory(prefix='ase_classdiff_') as tmp:
-        request_path = Path(tmp) / 'request.json'
-        response_path = Path(tmp) / 'response.json'
-        request_path.write_text(json.dumps(request), encoding='utf-8')
-        try:
-            proc = subprocess.run(
-                [java, f'-Xmx{xmx}', '-cp', str(CLASS_DIFF_JAR), CLASS_DIFF_ENTRY,
-                 str(request_path), str(response_path)],
-                capture_output=True, text=True, timeout=900)
-        except (OSError, subprocess.SubprocessError) as exc:
-            result['error'] = f'class diff failed: {exc}'
-            return result
-        if not response_path.is_file():
-            detail = (proc.stderr or '').strip().splitlines()
-            result['error'] = detail[-1] if detail else f'class diff exited {proc.returncode}'
-            return result
-        try:
-            response = json.loads(response_path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
-            result['error'] = f'invalid class diff output: {exc}'
-            return result
+    idx_a = None
+    idx_b = None
+    try:
+        idx_a = DexDbIndex(db_a)
+        idx_b = DexDbIndex(db_b)
 
-    response.setdefault('available', True)
-    return response
+        for target in targets.values():
+            comp_section['total'] += 1
+            cls_name = target['className']
+            in_a, in_b = target['inBaseline'], target['inCandidate']
+            a = idx_a.resolve_component(target) if in_a else None
+            b = idx_b.resolve_component(target) if in_b else None
+
+            if in_a and in_b:
+                if a is None or b is None:
+                    comp_section['unresolved'].append({
+                        'class': cls_name, 'package': target['package'], 'type': target['type'],
+                        'reason': 'not found in baseline' if a is None else 'not found in candidate',
+                    })
+                    continue
+                comp_section['resolved'] += 1
+                changed_entry = None
+                enclosing_pair = None
+                if a['exact_hash'] != b['exact_hash']:
+                    changed_entry = {
+                        'class': cls_name, 'package': target['package'], 'type': target['type'],
+                        'body_changed': True,
+                        'baseline': a['container'], 'candidate': b['container'],
+                    }
+                else:
+                    enc_descs = _enclosing_descs(b['desc'])
+                    if enc_descs:
+                        callees = idx_b.get_callees(b['id']) | idx_a.get_callees(a['id'])
+                        for enc_desc in enc_descs:
+                            if enc_desc not in callees:
+                                continue
+                            ea = idx_a.resolve_by_desc(enc_desc, a['container_id'])
+                            eb = idx_b.resolve_by_desc(enc_desc, b['container_id'])
+                            if ea and eb and ea['exact_hash'] != eb['exact_hash']:
+                                enclosing_pair = (ea, eb)
+                                changed_entry = {
+                                    'class': cls_name, 'package': target['package'],
+                                    'type': target['type'], 'body_changed': True,
+                                    'enclosing': _desc_to_raw_name(enc_desc),
+                                    'baseline': ea['container'], 'candidate': eb['container'],
+                                }
+                                break
+                if changed_entry is not None:
+                    changed_entry['entrypoint_changed'] = _component_entrypoint_changed(
+                        target['type'], idx_a, idx_b, a, b, enclosing_pair)
+                    comp_section['changed'].append(changed_entry)
+            elif in_b:
+                if b is None:
+                    comp_section['unresolved'].append({
+                        'class': cls_name, 'package': target['package'], 'type': target['type'],
+                        'reason': 'not found in candidate',
+                    })
+                    continue
+                comp_section['resolved'] += 1
+                comp_section['added'].append({
+                    'class': cls_name, 'package': target['package'], 'type': target['type'],
+                    'container': b['container'],
+                })
+            elif in_a:
+                if a is None:
+                    comp_section['unresolved'].append({
+                        'class': cls_name, 'package': target['package'], 'type': target['type'],
+                        'reason': 'not found in baseline',
+                    })
+                    continue
+                comp_section['resolved'] += 1
+                comp_section['removed'].append({
+                    'class': cls_name, 'package': target['package'], 'type': target['type'],
+                    'container': a['container'],
+                })
+
+        for cls_name in binder_impl_names:
+            binder_section['total'] += 1
+            a = idx_a.resolve_binder(cls_name)
+            b = idx_b.resolve_binder(cls_name)
+            if a is not None and b is not None:
+                binder_section['resolved'] += 1
+                changed_entry = None
+                if a['exact_hash'] != b['exact_hash']:
+                    changed_entry = {
+                        'class': cls_name, 'body_changed': True,
+                        'baseline': a['container'], 'candidate': b['container'],
+                    }
+
+                enclosing_pairs = []
+                for enc_desc in _enclosing_descs(b['desc']):
+                    ea = idx_a.resolve_by_desc(enc_desc, a['container_id'])
+                    eb = idx_b.resolve_by_desc(enc_desc, b['container_id'])
+                    if ea and eb:
+                        enclosing_pairs.append((ea, eb))
+                        if changed_entry is None and ea['exact_hash'] != eb['exact_hash']:
+                            changed_entry = {
+                                'class': cls_name, 'body_changed': True,
+                                'enclosing': _desc_to_raw_name(enc_desc),
+                                'baseline': ea['container'], 'candidate': eb['container'],
+                            }
+
+                super_pairs = []
+                cur_sa_desc, cur_sb_desc = a['super_desc'], b['super_desc']
+                cur_ca_id, cur_cb_id = a['container_id'], b['container_id']
+                for _depth in range(2):
+                    if not _is_trackable_binder_super(cur_sb_desc):
+                        break
+                    sa_desc = cur_sa_desc if _is_trackable_binder_super(cur_sa_desc) else cur_sb_desc
+                    sa = idx_a.resolve_by_desc(sa_desc, cur_ca_id)
+                    sb = idx_b.resolve_by_desc(cur_sb_desc, cur_cb_id)
+                    if not sa or not sb:
+                        break
+                    super_pairs.append((sa, sb))
+                    if changed_entry is None and sa['exact_hash'] != sb['exact_hash']:
+                        changed_entry = {
+                            'class': cls_name, 'body_changed': True,
+                            'super': _desc_to_raw_name(cur_sb_desc),
+                            'baseline': sa['container'], 'candidate': sb['container'],
+                        }
+                    cur_sa_desc, cur_sb_desc = sa['super_desc'], sb['super_desc']
+                    cur_ca_id, cur_cb_id = sa['container_id'], sb['container_id']
+
+                if changed_entry is not None:
+                    affected = _binder_changed_methods(
+                        idx_a, idx_b, a, b, enclosing_pairs, super_pairs)
+                    if affected:
+                        changed_entry['changed_methods'] = affected
+                    binder_section['changed'].append(changed_entry)
+            elif b is not None:
+                binder_section['resolved'] += 1
+                binder_section['added'].append({'class': cls_name, 'container': b['container']})
+            elif a is not None:
+                binder_section['resolved'] += 1
+                binder_section['removed'].append({'class': cls_name, 'container': a['container']})
+            else:
+                binder_section['unresolved'].append({
+                    'class': cls_name, 'reason': 'not found in baseline or candidate',
+                })
+    except sqlite3.Error as exc:
+        result['error'] = f'dex_index.db query failed: {exc}'
+        return result
+    finally:
+        if idx_a is not None:
+            idx_a.close()
+        if idx_b is not None:
+            idx_b.close()
+
+    comp_section['changed_count'] = len(comp_section['changed'])
+    comp_section['added_count'] = len(comp_section['added'])
+    comp_section['removed_count'] = len(comp_section['removed'])
+    binder_section['changed_count'] = len(binder_section['changed'])
+    binder_section['added_count'] = len(binder_section['added'])
+    binder_section['removed_count'] = len(binder_section['removed'])
+
+    return {
+        'available': True,
+        'error': None,
+        'components': comp_section,
+        'binder_impl': binder_section,
+    }
 
 
 def component_class_name(name):
@@ -1813,6 +2235,19 @@ def main(argv=None):
         'generated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
         'files': {'baseline': str(baseline), 'candidate': str(candidate)},
     }
+
+    dex_missing = []
+    for side, dump in (('baseline', baseline), ('candidate', candidate)):
+        issue = artifact_issue(dump, 'dex', 'dex_index.db')
+        if issue:
+            dex_missing.append((side, dump, issue))
+    if dex_missing:
+        print('error: dex_index.db is required on both sides and cannot be skipped '
+              'with --ignore-missing:', file=sys.stderr)
+        for side, dump, issue in dex_missing:
+            print(f'  {side}: {dump / "dex_index.db"} ({issue})', file=sys.stderr)
+            print(f'    run: ./run.sh "{dump}" --dex-export', file=sys.stderr)
+        return 2
 
     missing = []
     for section in SECTIONS:
