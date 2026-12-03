@@ -425,6 +425,7 @@ public final class DexExportMain {
             st.execute("CREATE INDEX idx_classes_fuzzy ON classes(fuzzy_hash)");
             st.execute("CREATE INDEX idx_classes_container ON classes(container_id)");
             st.execute("CREATE INDEX idx_methods_class ON methods(class_id)");
+            st.execute("CREATE INDEX idx_strings_class ON class_strings(class_id)");
             st.execute("CREATE INDEX idx_strings_hash ON class_strings(str_hash)");
             st.execute("CREATE INDEX idx_edges_caller ON call_edges(caller_class_id)");
             st.execute("CREATE INDEX idx_edges_callee ON call_edges(callee_sym_id)");

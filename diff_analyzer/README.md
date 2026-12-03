@@ -87,6 +87,7 @@ apex
   "changed": [
     {
       "package": "com.example",
+      "similarity": 0.985,
       "uses_permissions_added": ["android.permission.CAMERA"],
       "uses_permissions_removed": [],
       "protected_broadcasts_added": [],
@@ -95,8 +96,12 @@ apex
       "components": {
         "added": ["com.example/com.example.New"],
         "removed": [],
-        "entrypoint_changed": ["com.example/com.example.MainActivity"],
-        "changed": ["com.example/com.example.Svc"],
+        "entrypoint_changed": [
+          {"name": "com.example/com.example.MainActivity", "similarity": 0.873}
+        ],
+        "changed": [
+          {"name": "com.example/com.example.Svc", "similarity": 0.961}
+        ],
         "newly_exported": ["com.example/com.example.New"],
         "newly_hidden": [],
         "permission_changed": [],
@@ -113,7 +118,8 @@ apex
 
 - `added` / `removed`：只列包名。
 - `uid_changed`：只记录跨 `10000`（系统/应用 UID 分界）或双方都 `< 10000` 的变化；双方都 `>= 10000` 的应用 UID 重分配忽略。字段为 `value`（当前 UID）和 `old`（旧 UID）。
-- 包内 `components`：组件变化分类，值为名字数组。
+- `packages.changed[].similarity`：整包 DEX 相似度（按类方法数加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；保留 3 位小数，真实值 `< 1.0` 时不向上四舍五入至 `1.0`，最高为 `0.999`；包无 DEX 类时省略）。
+- 包内 `components`：`entrypoint_changed` 与 `changed` 为对象数组 `{"name": "...", "similarity": 0.873}`（仅清单变化的 `changed` 条目省略 `similarity`），其余分类为组件名数组。
 - 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` 与 `components` 平级。
 - `added` / `removed` 包不展开组件明细；下游需按包名回查候选/基线的 `all_comp.json`。
 
@@ -185,7 +191,8 @@ apex
       "descriptor": "android.app.IActivityTaskManager",
       "impl": {
         "name": "com.android.server.wm.ActivityTaskManagerService",
-        "status": "body_changed"
+        "status": "body_changed",
+        "similarity": 0.942
       },
       "methods_added": ["..."],
       "methods_removed": ["..."],
@@ -201,7 +208,7 @@ apex
 - 已有服务上的接口新增/删除也进入 `changed`，通过 `methods_added` / `methods_removed` 表达；AIDL 签名未变但 `impl` 类方法体发生变化的 Java 接口（纯 `body_changed`）同样进入 `changed`，且不输出 `methods_added` / `methods_removed`。
 - `methods_changed`：Java 接口双侧共有的 AIDL 方法中，自身方法体变化或经 `{impl, enclosing, super}` 调用链可达变更方法的精确子集（格式与 `methods_added` / `methods_removed` 一致，为空时省略）；与类级 `impl.status = "body_changed"` 构成两层信号。
 - `type`：`java` / `native`；native 条目没有 `impl`。
-- `impl.status`：`body_changed` / `unchanged` / `added` / `removed` / `unresolved`；impl 类被替换时额外输出 `old`；若薄壳内部类（如 `$BinderService` / `$Stub`）本身未变但其外部类变化，输出 `enclosing`；若继承型服务本身未变但自定义父类（最多回溯 2 级，跳过 `Object`/`Binder`/`$Stub`）变化，输出 `super`。
+- `impl.status`：`body_changed` / `unchanged` / `added` / `removed` / `unresolved`；impl 类被替换时额外输出 `old`；若薄壳内部类（如 `$BinderService` / `$Stub`）本身未变但其外部类变化，输出 `enclosing`；若继承型服务本身未变但自定义父类（最多回溯 2 级，跳过 `Object`/`Binder`/`$Stub`）变化，输出 `super`；`status == "body_changed"` 时额外输出 `similarity`（综合方法指令加权 `0.70` + 字符串 Jaccard `0.15` + 调用边 Jaccard `0.15`，缺项按剩余维度重归一，保留 3 位小数，真实值 `< 1.0` 时不四舍五入至 `1.0`，上限 `0.999`）。
 - Native 接口的 `.so` / `backend` 与 `.so` 二进制哈希变化：
 
 ```json

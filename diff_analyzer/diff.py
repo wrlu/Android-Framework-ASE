@@ -1171,11 +1171,14 @@ class DexDbIndex:
         self.containers_by_id = {}
         self.container_id_by_path = {}
         self.package_container_ids = {}
+        self.all_package_container_ids = {}
         self.jar_container_ids = []
         for cid, rel_path, pkg, kind in self.conn.execute(
-                'SELECT id, rel_path, package, kind FROM containers'):
+                'SELECT id, rel_path, package, kind FROM containers ORDER BY id'):
             self.containers_by_id[cid] = (rel_path, pkg, kind)
             self.container_id_by_path[rel_path] = cid
+            if pkg:
+                self.all_package_container_ids.setdefault(pkg, []).append(cid)
             if kind == 'apk' and pkg:
                 self.package_container_ids.setdefault(pkg, []).append(cid)
             elif kind in ('framework_jar', 'apex_jar'):
@@ -1184,7 +1187,32 @@ class DexDbIndex:
         self._jar_classes = None
         self._desc_cache = {}
         self._methods_cache = {}
+        self._strings_cache = {}
         self._callees_cache = {}
+        self._has_strings_class_idx = False
+        for row in self.conn.execute("PRAGMA index_list('class_strings')"):
+            idx_name = row[1].replace('"', '""')
+            cols = list(self.conn.execute(f'PRAGMA index_info("{idx_name}")'))
+            if cols and cols[0][2] == 'class_id':
+                self._has_strings_class_idx = True
+                break
+
+    def prefetch_strings(self, class_ids):
+        """Batch-load class_strings for many class_ids in a single table scan
+        when idx_strings_class is absent (older dex_index.db files).
+        """
+        needed = {cid for cid in class_ids if cid not in self._strings_cache}
+        if not needed:
+            return
+        if self._has_strings_class_idx:
+            for cid in needed:
+                self.get_strings(cid)
+            return
+        for cid in needed:
+            self._strings_cache[cid] = set()
+        for cid, str_hash in self.conn.execute('SELECT class_id, str_hash FROM class_strings'):
+            if cid in needed:
+                self._strings_cache[cid].add(str_hash)
 
     def close(self):
         try:
@@ -1306,17 +1334,31 @@ class DexDbIndex:
         self._desc_cache[cache_key] = hit
         return hit
 
-    def get_methods(self, class_id):
+    def get_methods_weighted(self, class_id):
         cached = self._methods_cache.get(class_id)
         if cached is not None:
             return cached
         mapping = {}
-        for name, proto, exact_body_hash in self.conn.execute(
-                'SELECT name, proto, exact_body_hash FROM methods WHERE class_id = ?',
-                (class_id,)):
-            mapping[f'{name}{proto}'] = exact_body_hash
+        for name, proto, exact_body_hash, insn_count in self.conn.execute(
+                'SELECT name, proto, exact_body_hash, insn_count '
+                'FROM methods WHERE class_id = ?', (class_id,)):
+            mapping[f'{name}{proto}'] = (exact_body_hash, max(1, insn_count or 0))
         self._methods_cache[class_id] = mapping
         return mapping
+
+    def get_methods(self, class_id):
+        return {k: v[0] for k, v in self.get_methods_weighted(class_id).items()}
+
+    def get_strings(self, class_id):
+        cached = self._strings_cache.get(class_id)
+        if cached is not None:
+            return cached
+        strings = {
+            row[0] for row in self.conn.execute(
+                'SELECT str_hash FROM class_strings WHERE class_id = ?', (class_id,))
+        }
+        self._strings_cache[class_id] = strings
+        return strings
 
     def get_callees(self, class_id):
         cached = self._callees_cache.get(class_id)
@@ -1330,6 +1372,119 @@ class DexDbIndex:
         }
         self._callees_cache[class_id] = callees
         return callees
+
+    def get_package_classes(self, package_name):
+        cids = self.all_package_container_ids.get(package_name) or ()
+        if not cids:
+            return {}
+        mapping = {}
+        for cid in cids:
+            for desc, exact_hash, fuzzy_hash, method_count in self.conn.execute(
+                    'SELECT desc, exact_hash, fuzzy_hash, method_count '
+                    'FROM classes WHERE container_id = ?', (cid,)):
+                if desc not in mapping:
+                    mapping[desc] = (exact_hash, fuzzy_hash, max(1, method_count or 0))
+        return mapping
+
+
+def _round_similarity(score):
+    """Round similarity to 3 decimals without rounding values < 1.0 up to 1.0."""
+    if score >= 1.0:
+        return 1.0
+    rounded = round(score, 3)
+    return 0.999 if rounded >= 1.0 else rounded
+
+
+def _class_similarity(idx_a, idx_b, cls_a, cls_b):
+    """Formula B: weighted combination of method insn-weight (0.70),
+    class_strings Jaccard (0.15), and call_edges Jaccard (0.15),
+    renormalized across non-empty dimensions.
+    """
+    dims = []
+
+    ma = idx_a.get_methods_weighted(cls_a['id'])
+    mb = idx_b.get_methods_weighted(cls_b['id'])
+    if ma or mb:
+        matched_w = 0
+        total_w = 0
+        for key in set(ma) | set(mb):
+            ha, wa = ma.get(key, (None, 0))
+            hb, wb = mb.get(key, (None, 0))
+            w = max(wa, wb)
+            total_w += w
+            if ha is not None and ha == hb:
+                matched_w += w
+        if total_w > 0:
+            dims.append((0.70, matched_w / total_w))
+
+    sa = idx_a.get_strings(cls_a['id'])
+    sb = idx_b.get_strings(cls_b['id'])
+    if sa or sb:
+        dims.append((0.15, len(sa & sb) / len(sa | sb)))
+
+    ca = idx_a.get_callees(cls_a['id'])
+    cb = idx_b.get_callees(cls_b['id'])
+    if ca or cb:
+        dims.append((0.15, len(ca & cb) / len(ca | cb)))
+
+    if not dims:
+        return 1.0 if cls_a['exact_hash'] == cls_b['exact_hash'] else 0.0
+    total_dim_w = sum(w for w, _ in dims)
+    return _round_similarity(sum(w * v for w, v in dims) / total_dim_w)
+
+
+def _package_similarity(idx_a, idx_b, package_name):
+    """Whole-package DEX similarity weighted by class method_count,
+    counting exact_hash matches and 1-to-1 fuzzy_hash R8 renames as unchanged.
+    """
+    classes_a = idx_a.get_package_classes(package_name)
+    classes_b = idx_b.get_package_classes(package_name)
+    if not classes_a and not classes_b:
+        return None
+    if not classes_a or not classes_b:
+        return 0.0
+
+    common = set(classes_a) & set(classes_b)
+    only_a = set(classes_a) - common
+    only_b = set(classes_b) - common
+
+    matched_w = 0
+    total_w = 0
+    for desc in common:
+        ea, _fa, wa = classes_a[desc]
+        eb, _fb, wb = classes_b[desc]
+        w = max(wa, wb)
+        total_w += w
+        if ea == eb:
+            matched_w += w
+
+    if only_a and only_b:
+        fa_buckets = {}
+        for desc in only_a:
+            fa_buckets.setdefault(classes_a[desc][1], []).append(desc)
+        fb_buckets = {}
+        for desc in only_b:
+            fb_buckets.setdefault(classes_b[desc][1], []).append(desc)
+        matched_a = set()
+        matched_b = set()
+        for fh, da_list in fa_buckets.items():
+            db_list = fb_buckets.get(fh)
+            if db_list and len(da_list) == 1 and len(db_list) == 1:
+                da, db = da_list[0], db_list[0]
+                matched_a.add(da)
+                matched_b.add(db)
+                w = max(classes_a[da][2], classes_b[db][2])
+                matched_w += w
+                total_w += w
+        only_a -= matched_a
+        only_b -= matched_b
+
+    for desc in only_a:
+        total_w += classes_a[desc][2]
+    for desc in only_b:
+        total_w += classes_b[desc][2]
+
+    return _round_similarity(matched_w / total_w) if total_w > 0 else 1.0
 
 
 def _diff_method_keys(methods_a, methods_b):
@@ -1472,34 +1627,24 @@ def diff_bytecode(baseline, candidate, components_result=None):
         in_candidate = key in candidate_components
         entry = candidate_components.get(key) or baseline_components[key]
         component = entry['component']
-        target = component.get('targetActivity')
-        if target:
-            target = target.replace('/', '.')
-        else:
-            target = name.split('/', 1)[-1].replace('$', '.')
+        target = component_target_class(name, component)
         if not target:
             continue
-        score = 2 if target.startswith(package + '.') else 0
-        if target not in targets:
-            targets[target] = {
+        tkey = (package, target)
+        if tkey not in targets:
+            targets[tkey] = {
                 'package': package,
                 'type': component_type,
                 'className': target,
                 'apkHint': entry.get('filename') or '',
                 'inBaseline': in_baseline,
                 'inCandidate': in_candidate,
-                'score': score,
             }
         else:
-            targets[target]['inBaseline'] = targets[target]['inBaseline'] or in_baseline
-            targets[target]['inCandidate'] = targets[target]['inCandidate'] or in_candidate
-            if score > targets[target]['score']:
-                targets[target].update({
-                    'package': package,
-                    'type': component_type,
-                    'apkHint': entry.get('filename') or '',
-                    'score': score,
-                })
+            targets[tkey]['inBaseline'] = targets[tkey]['inBaseline'] or in_baseline
+            targets[tkey]['inCandidate'] = targets[tkey]['inCandidate'] or in_candidate
+            if not targets[tkey]['apkHint'] and entry.get('filename'):
+                targets[tkey]['apkHint'] = entry.get('filename') or ''
 
     baseline_impls = load_service_impls(baseline)
     candidate_impls = load_service_impls(candidate)
@@ -1522,6 +1667,7 @@ def diff_bytecode(baseline, candidate, components_result=None):
         idx_a = DexDbIndex(db_a)
         idx_b = DexDbIndex(db_b)
 
+        pending_sim = []
         for target in targets.values():
             comp_section['total'] += 1
             cls_name = target['className']
@@ -1539,7 +1685,9 @@ def diff_bytecode(baseline, candidate, components_result=None):
                 comp_section['resolved'] += 1
                 changed_entry = None
                 enclosing_pair = None
+                sim_pair = None
                 if a['exact_hash'] != b['exact_hash']:
+                    sim_pair = (a, b)
                     changed_entry = {
                         'class': cls_name, 'package': target['package'], 'type': target['type'],
                         'body_changed': True,
@@ -1556,6 +1704,7 @@ def diff_bytecode(baseline, candidate, components_result=None):
                             eb = idx_b.resolve_by_desc(enc_desc, b['container_id'])
                             if ea and eb and ea['exact_hash'] != eb['exact_hash']:
                                 enclosing_pair = (ea, eb)
+                                sim_pair = (ea, eb)
                                 changed_entry = {
                                     'class': cls_name, 'package': target['package'],
                                     'type': target['type'], 'body_changed': True,
@@ -1567,6 +1716,8 @@ def diff_bytecode(baseline, candidate, components_result=None):
                     changed_entry['entrypoint_changed'] = _component_entrypoint_changed(
                         target['type'], idx_a, idx_b, a, b, enclosing_pair)
                     comp_section['changed'].append(changed_entry)
+                    if sim_pair is not None:
+                        pending_sim.append((changed_entry, sim_pair[0], sim_pair[1]))
             elif in_b:
                 if b is None:
                     comp_section['unresolved'].append({
@@ -1599,7 +1750,9 @@ def diff_bytecode(baseline, candidate, components_result=None):
             if a is not None and b is not None:
                 binder_section['resolved'] += 1
                 changed_entry = None
+                sim_pair = None
                 if a['exact_hash'] != b['exact_hash']:
+                    sim_pair = (a, b)
                     changed_entry = {
                         'class': cls_name, 'body_changed': True,
                         'baseline': a['container'], 'candidate': b['container'],
@@ -1612,6 +1765,7 @@ def diff_bytecode(baseline, candidate, components_result=None):
                     if ea and eb:
                         enclosing_pairs.append((ea, eb))
                         if changed_entry is None and ea['exact_hash'] != eb['exact_hash']:
+                            sim_pair = (ea, eb)
                             changed_entry = {
                                 'class': cls_name, 'body_changed': True,
                                 'enclosing': _desc_to_raw_name(enc_desc),
@@ -1631,6 +1785,7 @@ def diff_bytecode(baseline, candidate, components_result=None):
                         break
                     super_pairs.append((sa, sb))
                     if changed_entry is None and sa['exact_hash'] != sb['exact_hash']:
+                        sim_pair = (sa, sb)
                         changed_entry = {
                             'class': cls_name, 'body_changed': True,
                             'super': _desc_to_raw_name(cur_sb_desc),
@@ -1645,6 +1800,8 @@ def diff_bytecode(baseline, candidate, components_result=None):
                     if affected:
                         changed_entry['changed_methods'] = affected
                     binder_section['changed'].append(changed_entry)
+                    if sim_pair is not None:
+                        pending_sim.append((changed_entry, sim_pair[0], sim_pair[1]))
             elif b is not None:
                 binder_section['resolved'] += 1
                 binder_section['added'].append({'class': cls_name, 'container': b['container']})
@@ -1655,6 +1812,39 @@ def diff_bytecode(baseline, candidate, components_result=None):
                 binder_section['unresolved'].append({
                     'class': cls_name, 'reason': 'not found in baseline or candidate',
                 })
+
+        if pending_sim:
+            idx_a.prefetch_strings({ca['id'] for _, ca, _ in pending_sim})
+            idx_b.prefetch_strings({cb['id'] for _, _, cb in pending_sim})
+            for entry_obj, ca, cb in pending_sim:
+                entry_obj['similarity'] = _class_similarity(idx_a, idx_b, ca, cb)
+        package_similarity = {}
+        all_dex_pkgs = set(idx_a.all_package_container_ids) | set(idx_b.all_package_container_ids)
+        if components_result:
+            apk_changed_pkgs = {
+                item['package'] for item in components_result['packages']['changed']
+                if (item.get('apk') or {}).get('changed')
+            }
+            for pkg in sorted(apk_changed_pkgs & all_dex_pkgs):
+                sim = _package_similarity(idx_a, idx_b, pkg)
+                if sim is not None:
+                    package_similarity[pkg] = sim
+            has_cls_sql = (
+                'SELECT DISTINCT ct.package FROM containers ct '
+                'WHERE ct.package IS NOT NULL '
+                'AND EXISTS (SELECT 1 FROM classes c WHERE c.container_id = ct.id)'
+            )
+            non_empty_pkgs = (
+                {row[0] for row in idx_a.conn.execute(has_cls_sql)}
+                | {row[0] for row in idx_b.conn.execute(has_cls_sql)}
+            )
+            for pkg in non_empty_pkgs - apk_changed_pkgs:
+                package_similarity[pkg] = 1.0
+        else:
+            for pkg in sorted(all_dex_pkgs):
+                sim = _package_similarity(idx_a, idx_b, pkg)
+                if sim is not None:
+                    package_similarity[pkg] = sim
     except sqlite3.Error as exc:
         result['error'] = f'dex_index.db query failed: {exc}'
         return result
@@ -1676,6 +1866,7 @@ def diff_bytecode(baseline, candidate, components_result=None):
         'error': None,
         'components': comp_section,
         'binder_impl': binder_section,
+        'package_similarity': package_similarity,
     }
 
 
@@ -1683,21 +1874,36 @@ def component_class_name(name):
     return name.split('/', 1)[-1].replace('$', '.')
 
 
-def bytecode_class_maps(bytecode, section):
+def component_target_class(name, component=None):
+    target = component.get('targetActivity') if isinstance(component, dict) else None
+    if target:
+        return target.replace('/', '.').replace('$', '.')
+    return component_class_name(name)
+
+
+def bytecode_class_maps(bytecode, section, by_package=False):
     maps = {'added': {}, 'removed': {}, 'changed': {}, 'unresolved': {}}
     section_data = (bytecode or {}).get(section) or {}
     for status in maps:
         for item in section_data.get(status) or []:
-            key = (item.get('class') or '').replace('$', '.')
-            if key:
-                maps[status][key] = item
+            cls_key = (item.get('class') or '').replace('$', '.')
+            if not cls_key:
+                continue
+            key = (item.get('package') or '', cls_key) if by_package else cls_key
+            maps[status][key] = item
     return maps
 
 
-def class_status(className, maps):
-    if not className:
+def class_status(lookup_key, maps):
+    if not lookup_key:
         return None
-    key = className.replace('$', '.')
+    if isinstance(lookup_key, tuple):
+        pkg, cls = lookup_key
+        if not cls:
+            return None
+        key = (pkg or '', cls.replace('$', '.'))
+    else:
+        key = lookup_key.replace('$', '.')
     item = maps['changed'].get(key)
     if item:
         return {
@@ -1706,6 +1912,7 @@ def class_status(className, maps):
             'entrypoint_changed': bool(item.get('entrypoint_changed')),
             'enclosing': item.get('enclosing'),
             'super': item.get('super'),
+            'similarity': item.get('similarity'),
             'changed_methods': item.get('changed_methods') or [],
             'baseline': item.get('baseline'),
             'candidate': item.get('candidate'),
@@ -1722,16 +1929,10 @@ def class_status(className, maps):
     return None
 
 
-def component_keys_by_class(baseline, candidate):
-    result = {}
-    for dump in (baseline, candidate):
-        for key in load_component_targets(dump):
-            result.setdefault(component_class_name(key[2]), set()).add(key)
-    return result
-
-
 def merge_components(old, bytecode, baseline, candidate):
-    maps = bytecode_class_maps(bytecode, 'components')
+    maps = bytecode_class_maps(bytecode, 'components', by_package=True)
+    baseline_targets = load_component_targets(baseline)
+    candidate_targets = load_component_targets(candidate)
     result = {
         'availability': old['availability'],
         'summary': dict(old['summary']) if old.get('summary') else None,
@@ -1750,29 +1951,34 @@ def merge_components(old, bytecode, baseline, candidate):
                      for item in old['components']['accessibility_changed']}
     excluded = set()
     for status in ('added', 'removed'):
+        target_map = candidate_targets if status == 'added' else baseline_targets
         for item in old['components'][status]:
             entry = {key: item.get(key) for key in
                      ('package', 'type', 'name', 'exported', 'permission')}
             if item['name'] in accessibility:
                 entry['accessibility'] = accessibility[item['name']]
-            className = component_class_name(item['name'])
+            comp_key = (item.get('package'), item.get('type'), item.get('name'))
+            target_entry = target_map.get(comp_key)
+            className = component_target_class(
+                item['name'], target_entry['component'] if target_entry else None)
+            map_key = (item.get('package') or '', className)
             info = {'status': status}
-            own = maps[status].get(className)
+            own = maps[status].get(map_key)
             if own and own.get('container'):
                 info['container'] = own['container']
-            changed_class = maps['changed'].get(className)
+            changed_class = maps['changed'].get(map_key)
             if changed_class:
                 info.update({
                     'body_changed': changed_class.get('body_changed'),
                     'baseline': changed_class.get('baseline'),
                     'candidate': changed_class.get('candidate'),
                 })
-            unresolved_class = maps['unresolved'].get(className)
+            unresolved_class = maps['unresolved'].get(map_key)
             if unresolved_class:
                 info['reason'] = unresolved_class.get('reason')
             entry['class'] = info
             result[status].append(entry)
-            excluded.add((item.get('package'), item.get('type'), item.get('name')))
+            excluded.add(comp_key)
 
     changed = {}
 
@@ -1803,50 +2009,53 @@ def merge_components(old, bytecode, baseline, candidate):
                    if key not in ('package', 'type', 'name')}
         changed_entry(item['package'], item['type'], item['name'])['intent_filters'] = payload
 
-    baseline_keys = set(load_component_targets(baseline))
-    candidate_keys = set(load_component_targets(candidate))
-    common_keys = baseline_keys & candidate_keys
-    keys_by_class = component_keys_by_class(baseline, candidate)
-    for className in maps['changed']:
-        for key in keys_by_class.get(className, ()):
+    common_keys = set(baseline_targets) & set(candidate_targets)
+    keys_by_pkg_class = {}
+    for target_map in (baseline_targets, candidate_targets):
+        for key, entry in target_map.items():
+            cls_name = component_target_class(key[2], entry['component'])
+            if cls_name:
+                keys_by_pkg_class.setdefault((key[0], cls_name), set()).add(key)
+    for map_key in maps['changed']:
+        for key in keys_by_pkg_class.get(map_key, ()):
             if key not in common_keys:
                 continue
-            changed_entry(key[0], key[1], key[2])['class'] = class_status(className, maps)
+            changed_entry(key[0], key[1], key[2])['class'] = class_status(map_key, maps)
 
     result['changed'] = [changed[key] for key in sorted(changed)
                          if key not in excluded]
 
     packages = {}
 
-    def package_entry(name):
+    def raw_package_entry(name):
         if name not in packages:
             packages[name] = {'name': name}
         return packages[name]
 
     for status in ('added', 'removed', 'changed'):
         for item in old['packages'][status]:
-            entry = package_entry(item['package'])
+            entry = raw_package_entry(item['package'])
             entry['status'] = status
 
     for status in ('added', 'removed', 'changed'):
         for item in result[status]:
-            entry = package_entry(item['package'])
+            entry = raw_package_entry(item['package'])
             component = {key: value for key, value in item.items() if key != 'package'}
             entry.setdefault(status, []).append(component)
 
     grouped = {}
 
-    def package_entry(name):
+    def grouped_package_entry(name):
         if name not in grouped:
             grouped[name] = {'name': name}
         return grouped[name]
 
     def add(package, key, value):
-        package_entry(package).setdefault(key, []).append(value)
+        grouped_package_entry(package).setdefault(key, []).append(value)
 
     for name in sorted(packages):
         entry = packages[name]
-        target = package_entry(name)
+        target = grouped_package_entry(name)
         if 'status' in entry:
             target['status'] = entry['status']
         for status in ('added', 'removed'):
@@ -1864,10 +2073,13 @@ def merge_components(old, bytecode, baseline, candidate):
                                    and accessibility.get('to') is not None)
             is_no_longer_accessible = (accessibility.get('to') is None
                                        and accessibility.get('from') is not None)
+            comp_obj = {'name': component['name']}
+            if class_info.get('similarity') is not None:
+                comp_obj['similarity'] = class_info['similarity']
             if class_info.get('entrypoint_changed'):
-                add(name, 'entrypoint_changed', component['name'])
+                add(name, 'entrypoint_changed', comp_obj)
             elif class_info or is_newly_accessible or is_no_longer_accessible:
-                add(name, 'changed', component['name'])
+                add(name, 'changed', comp_obj)
             exported = component.get('exported') or {}
             if exported.get('to') is True:
                 add(name, 'newly_exported', component['name'])
@@ -1899,6 +2111,7 @@ def merge_components(old, bytecode, baseline, candidate):
         if package:
             add(package, 'unresolved_classes', item.get('class'))
 
+    object_array_keys = {'entrypoint_changed', 'changed'}
     array_keys = {
         'added', 'removed', 'entrypoint_changed', 'changed', 'newly_exported', 'newly_hidden',
         'permission_changed', 'provider_permission_changed',
@@ -1908,6 +2121,7 @@ def merge_components(old, bytecode, baseline, candidate):
         'protected_broadcasts_added', 'protected_broadcasts_removed',
         'unresolved_classes',
     }
+    pkg_sim_map = (bytecode or {}).get('package_similarity') or {}
     result_packages = []
     for name in sorted(grouped):
         entry = grouped[name]
@@ -1915,7 +2129,17 @@ def merge_components(old, bytecode, baseline, candidate):
         if entry.get('status') == 'changed' and set(entry) <= {'name', 'status'}:
             continue
         for key in array_keys:
-            if key in entry:
+            if key not in entry:
+                continue
+            if key in object_array_keys:
+                by_name = {}
+                for obj in entry[key]:
+                    cname = obj['name']
+                    prev = by_name.get(cname)
+                    if prev is None or ('similarity' in obj and 'similarity' not in prev):
+                        by_name[cname] = obj
+                entry[key] = [by_name[cname] for cname in sorted(by_name)]
+            else:
                 entry[key] = sorted(set(entry[key]))
         result_packages.append(entry)
 
@@ -1930,6 +2154,8 @@ def merge_components(old, bytecode, baseline, candidate):
             removed_packages.append(entry['name'])
         else:
             detail = {'package': entry['name']}
+            if entry['name'] in pkg_sim_map:
+                detail['similarity'] = pkg_sim_map[entry['name']]
             for key in ('uses_permissions_added', 'uses_permissions_removed',
                         'protected_broadcasts_added', 'protected_broadcasts_removed',
                         'unresolved_classes'):
@@ -2029,19 +2255,20 @@ def merge_services(old, bytecode, baseline, candidate):
     def impl_info(impl):
         info = class_status(impl, maps)
         if not info:
-            return 'unchanged', None, None, []
+            return 'unchanged', None, None, None, []
         status = info.get('status') or 'unchanged'
         return (
             'body_changed' if status == 'changed' else status,
             info.get('enclosing'),
             info.get('super'),
+            info.get('similarity'),
             info.get('changed_methods') or [],
         )
 
     def matched_changed_methods(service, kind, descriptor, impl):
         if kind != 'java' or not impl:
             return []
-        status, _enclosing, _super, dex_methods = impl_info(impl)
+        status, _enclosing, _super, _similarity, dex_methods = impl_info(impl)
         if status != 'body_changed' or not dex_methods:
             return []
         dex_norm = {norm for key in dex_methods
@@ -2082,7 +2309,7 @@ def merge_services(old, bytecode, baseline, candidate):
               changed=None, so_changed=None):
         item = {'name': service, 'type': kind, 'descriptor': descriptor}
         if impl:
-            status, enclosing, super_cls, _dex_methods = impl_info(impl)
+            status, enclosing, super_cls, similarity, _dex_methods = impl_info(impl)
             impl_obj = {'name': impl}
             if old and old != impl:
                 impl_obj['old'] = old
@@ -2091,6 +2318,8 @@ def merge_services(old, bytecode, baseline, candidate):
                 impl_obj['enclosing'] = enclosing
             if super_cls:
                 impl_obj['super'] = super_cls
+            if status == 'body_changed' and similarity is not None:
+                impl_obj['similarity'] = similarity
             item['impl'] = impl_obj
         if added:
             item['methods_added'] = added
@@ -2231,7 +2460,7 @@ def main(argv=None):
         else candidate / 'diff.json'
 
     report = {
-        'schema_version': 3,
+        'schema_version': 4,
         'generated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
         'files': {'baseline': str(baseline), 'candidate': str(candidate)},
     }
