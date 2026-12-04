@@ -88,6 +88,7 @@ apex
     {
       "package": "com.example",
       "similarity": 0.985,
+      "resources_similarity": 0.962,
       "uses_permissions_added": ["android.permission.CAMERA"],
       "uses_permissions_removed": [],
       "protected_broadcasts_added": [],
@@ -119,6 +120,7 @@ apex
 - `added` / `removed`：只列包名。
 - `uid_changed`：只记录跨 `10000`（系统/应用 UID 分界）或双方都 `< 10000` 的变化；双方都 `>= 10000` 的应用 UID 重分配忽略。字段为 `value`（当前 UID）和 `old`（旧 UID）。
 - `packages.changed[].similarity`：整包 DEX 相似度（按类方法数加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；保留 3 位小数，真实值 `< 1.0` 时不向上四舍五入至 `1.0`，最高为 `0.999`；包无 DEX 类时省略）。
+- `packages.changed[].resources_similarity`：整包资源相似度（两层分析，排除 `AndroidManifest.xml`/`classes*.dex`/`META-INF/*`/`lib/*`；第一层 ZIP Central Directory 精确 CRC 匹配 + `(扩展名, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，解析 `resources.arsc` 二进制表、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件；综合 `0.40 × arsc + 0.60 × files`，缺项按非空维度重归一，真实值 `< 1.0` 上限 `0.999`；无资源条目时省略）。
 - 包内 `components`：`entrypoint_changed` 与 `changed` 为对象数组 `{"name": "...", "similarity": 0.873}`（仅清单变化的 `changed` 条目省略 `similarity`），其余分类为组件名数组。
 - 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` 与 `components` 平级。
 - `added` / `removed` 包不展开组件明细；下游需按包名回查候选/基线的 `all_comp.json`。

@@ -30,6 +30,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
+try:
+    from . import resource_similarity
+except ImportError:
+    _SELF_DIR = str(Path(__file__).resolve().parent)
+    if _SELF_DIR not in sys.path:
+        sys.path.insert(0, _SELF_DIR)
+    import resource_similarity
+
 SKIP_NAMES = {'.DS_Store'}
 
 COMPONENT_TYPES = ('activity', 'service', 'provider', 'receiver')
@@ -1387,12 +1395,7 @@ class DexDbIndex:
         return mapping
 
 
-def _round_similarity(score):
-    """Round similarity to 3 decimals without rounding values < 1.0 up to 1.0."""
-    if score >= 1.0:
-        return 1.0
-    rounded = round(score, 3)
-    return 0.999 if rounded >= 1.0 else rounded
+_round_similarity = resource_similarity.round_similarity
 
 
 def _class_similarity(idx_a, idx_b, cls_a, cls_b):
@@ -2178,6 +2181,61 @@ def merge_components(old, bytecode, baseline, candidate):
     }
 
 
+def attach_resources_similarity(packages_section, components_result, baseline, candidate, workers):
+    """Attach two-layer resources_similarity to each entry in packages.changed."""
+    changed_list = packages_section.get('changed') or []
+    if not changed_list:
+        return
+
+    apks_a = collect_apks(baseline)
+    apks_b = collect_apks(candidate)
+    apk_changed_pkgs = set()
+    if components_result:
+        for item in (components_result.get('packages') or {}).get('changed') or []:
+            if (item.get('apk') or {}).get('changed'):
+                apk_changed_pkgs.add(item['package'])
+
+    def compute_one(pkg):
+        paths_a = list((apks_a.get(pkg) or {}).values())
+        paths_b = list((apks_b.get(pkg) or {}).values())
+        if not paths_a and not paths_b:
+            return None
+        if pkg not in apk_changed_pkgs and paths_a and paths_b:
+            return 1.0 if resource_similarity.has_package_resources(paths_b) else None
+        return resource_similarity.compute_package_resources_similarity(paths_a, paths_b)
+
+    sim_map = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+        futures = {executor.submit(compute_one, item['package']): item['package']
+                   for item in changed_list}
+        for future in as_completed(futures):
+            pkg = futures[future]
+            try:
+                sim = future.result()
+            except Exception:
+                sim = None
+            if sim is not None:
+                sim_map[pkg] = sim
+
+    for i, item in enumerate(changed_list):
+        pkg = item['package']
+        if pkg not in sim_map:
+            continue
+        rebuilt = {}
+        inserted = False
+        for k, v in item.items():
+            rebuilt[k] = v
+            if k == 'similarity':
+                rebuilt['resources_similarity'] = sim_map[pkg]
+                inserted = True
+            elif k == 'package' and 'similarity' not in item:
+                rebuilt['resources_similarity'] = sim_map[pkg]
+                inserted = True
+        if not inserted:
+            rebuilt['resources_similarity'] = sim_map[pkg]
+        changed_list[i] = rebuilt
+
+
 DEX_PRIMITIVES = {
     'Z': 'boolean', 'B': 'byte', 'S': 'short', 'C': 'char',
     'I': 'int', 'J': 'long', 'F': 'float', 'D': 'double', 'V': 'void',
@@ -2504,6 +2562,8 @@ def main(argv=None):
     bytecode = diff_bytecode(baseline, candidate, components_result)
 
     report['packages'] = merge_components(components_result, bytecode, baseline, candidate)
+    attach_resources_similarity(
+        report['packages'], components_result, baseline, candidate, args.workers)
     report['permissions'] = diff_permission_definitions(baseline, candidate)
     report['binder'] = merge_services(services_result, bytecode, baseline, candidate)
     report['apex'] = diff_apex(baseline, candidate)
