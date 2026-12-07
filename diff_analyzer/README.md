@@ -6,7 +6,7 @@
 <candidate>/diff.json
 ```
 
-用于回答：新固件新增/删除了哪些包、组件、权限、Binder 接口，以及哪些实现类方法体发生了变化。
+用于回答：新固件新增/删除了哪些包、组件、权限、Binder 接口，哪些实现类方法体发生了变化，以及包/类 DEX 与 APK 资源的量化相似度。
 
 ---
 
@@ -28,7 +28,7 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump> --ignore-missing
 | `baseline` | 基线（旧）dump 目录 |
 | `candidate` | 候选（新）dump 目录 |
 | `-o, --output` | 输出路径（默认 `<candidate>/diff.json`） |
-| `--workers` | APK 哈希线程数（默认 8） |
+| `--workers` | APK 哈希与资源相似度并发线程数（默认 8） |
 | `--quiet` | 不打印终端摘要 |
 | `--ignore-missing` | 产物缺失时继续，受影响区段标记 `unavailable` |
 
@@ -54,6 +54,8 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump> --ignore-missing
 ---
 
 ## 输出结构
+
+当前 `schema_version` 为 `4`：
 
 ```text
 schema_version
@@ -254,7 +256,7 @@ apex
 
 类差异不单独输出 `bytecode`，而是并入 `packages` 与 `binder`：
 
-- 组件类按 `all_comp.json` 的声明类解析（activity-alias 用 `targetActivity`）；若内部类组件本身未变，但方法体中实际引用了其外部类（调用外部类方法或访问外部类字段）且该外部类发生变化，也会记入变更；
+- 组件类按 `(package, className)` 严格隔离解析（`activity-alias` 统一按 `targetActivity` 解析与回填），避免跨包同名三方/AndroidX 组件类串扰；若内部类组件本身未变，但方法体中实际引用了其外部类（调用外部类方法或访问外部类字段）且该外部类发生变化，也会记入变更；
 - 组件新增/删除时，类状态固定为 `added` / `removed`（即使该类在另一侧已存在）；只有两侧都存在的组件才比较方法体；
 - Binder impl 类来自 `service_aidl.txt`，所有 impl 都执行真实类检测；有 `methods_added/removed` 也不跳过；
 - 内部类 `$` / `.` 自动归一化；只输出变化和无解析结果，未变化的类不展开。
@@ -267,6 +269,19 @@ apex
 - 字段、注解、类继承关系等结构变化不计入。
 
 APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检测，不写入最终 `diff.json`。
+
+---
+
+## 相似度计算
+
+所有相似度结果保留 3 位小数，且**真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）**；真实值等于 `1.0` 时输出 `1.0`。
+
+- **类级 DEX 相似度（公式 B）**：`0.70 × 方法指令数加权匹配 + 0.15 × 类字符串 Jaccard + 0.15 × 调用边 Jaccard`（按非空维度重归一），输出于 `packages.changed[].components.entrypoint_changed[].similarity`、`changed[].similarity` 与 `binder.changed[].impl.similarity`。
+- **包级 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；单侧有 DEX 计 `0.0`，APK 未变但因清单/可达性变更进入 `packages.changed` 且含 DEX 类的包计 `1.0`，纯资源包省略。
+- **包级资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：
+  - 第一层（零解压）：读取包内全部 APK 的 ZIP Central Directory（排除 `AndroidManifest.xml`、根目录 `classes*.dex`、`META-INF/*`、`lib/*`、`stamp-cert-sha256`），按 `(path, crc, size)` 精确匹配，并对单侧剩余条目按 `(扩展名, size, crc)` 做 1-to-1 混淆抵消；
+  - 第二层（按需解压）：仅对 CRC 变化项解压，纯 Python 解析全部 split APK 合并后的 `resources.arsc`（支持 `FLAG_SPARSE`/`FLAG_OFFSET16`/`FLAG_COMPACT` 与 `typeIdOffset`）、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件（≤ 2 MiB）；
+  - 综合 `0.40 × arsc + 0.60 × files`（缺项按非空维度重归一；无资源条目时省略）。
 
 ---
 

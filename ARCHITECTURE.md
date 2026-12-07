@@ -7,7 +7,7 @@
 1. **固件采集与实机可达性测绘**：在**不要求设备 root** 的前提下，拉取 APK、APEX、各分区原生二进制、SELinux 与权限元数据，并结合设备端普通沙箱探针获取真实的低权限服务可达性基准；
 2. **Java / Native 双栈静态分析**：分别解析应用组件权限、Java AIDL 实现与 Native ELF Binder 服务端；
 3. **盲区对账**：将实机可达服务与静态分析结果求差集，暴露未匹配到标准 AIDL 的高价值盲区服务；
-4. **双固件增量差异分析**：对比两个 ASE dump 的包、组件、权限、Binder 接口、APEX 模块，并结合 DEX 方法体级指纹与调用图传播，区分高优先入口变化与低优先兜底变化；
+4. **双固件增量差异与相似度分析**：对比两个 ASE dump 的包、组件、权限、Binder 接口、APEX 模块，基于 `dex_index.db` 离线完成 DEX 方法体级指纹、调用图传播与类/包级相似度量化，并结合两层 APK 资源相似度分析区分代码变动与资源变动；
 5. **动态 PoC 验证与交互检索**：在隔离进程中快速编译执行 Java/DEX 验证脚本，并提供类 gdb 风格的本地 dump 交互检索工具。
 
 ---
@@ -27,11 +27,11 @@ flowchart TD
         Raw["packages/ · apex/ · system|vendor|.../\nservice_list.txt · permissions/ · accessible_services.txt"]
         StaticOut["all_comp.json · accessible_comp.json\nservice_aidl.txt · native_aidl.txt\naccessible_*_aidl.txt"]
         PostOut["unresolved_accessible_services.txt"]
-        DiffOut["diff.json (schema v3)"]
+        DiffOut["diff.json (schema v4)"]
     end
 
     subgraph Phase2["Phase 2: 静态分析"]
-        JavaAn["java_analyzer\n(JADX + dexlib2)"]
+        JavaAn["java_analyzer\n(JADX + dexlib2 + DexExport)"]
         NativeAn["native_analyzer\n(ELF + c++filt)"]
     end
 
@@ -40,7 +40,7 @@ flowchart TD
     end
 
     subgraph Phase4["Phase 4: 增量差异 / 动态验证 / 检索"]
-        DiffAn["diff_analyzer/diff.py\n(直接读 dex_index.db)"]
+        DiffAn["diff_analyzer\n(diff.py + resource_similarity.py)"]
         Runner["AttackSurfaceExplorer/runner.py\n(:runner 隔离进程)"]
         Shell["ase_shell/ase_shell.py"]
     end
@@ -75,9 +75,9 @@ flowchart TD
 
 | 工作流 | 入口 | 链路 | 适用场景 |
 |---|---|---|---|
-| **全量采集与分析** | `./run.sh <workspace>` | `collector` → `java_analyzer` → `native_analyzer` → `post_analyzer` | 新设备/新固件首次建档 |
+| **全量采集与分析** | `./run.sh <workspace>` | `collector` → `java_analyzer` → `native_analyzer` → `post_analyzer` → `--dex-export` | 新设备/新固件首次建档 |
 | **离线重分析** | `./run.sh <workspace> --analyze-only` | `java_analyzer` → `native_analyzer` → `post_analyzer` | 无需设备，分析器升级后重跑 |
-| **双固件差异分析** | `python3 diff_analyzer/diff.py <base> <cand>` | 产物校验 → 静态 diff → `ClassDiffMain` → 聚合输出 `diff.json` | 月度补丁/跨版本攻击面增量审计 |
+| **双固件差异分析** | `python3 diff_analyzer/diff.py <base> <cand>` | `dex_index.db` 强校验 → 静态 diff → SQLite 类/方法/包相似度 → 两层资源相似度 → `diff.json` | 月度补丁/跨版本攻击面增量审计 |
 | **动态验证 & 交互检索** | `AttackSurfaceExplorer/runner.py`、`ase_shell/ase_shell.py` | 本地秒级编译 DEX 推送执行 / 本地 REPL 查询 | 盲区服务实测、包与服务快速检索 |
 
 ---
@@ -97,16 +97,16 @@ flowchart TD
 | **静态层** | `accessible_comp.json` | `java_analyzer` | `diff_analyzer`、`ase_shell` | 弱权限可达组件子集（仅 `exported=true` 且 `enabled!=false`） |
 | **静态层** | `service_aidl.txt`、`accessible_service_aidl.txt` | `java_analyzer` | `native_analyzer`、`post_analyzer`、`diff_analyzer`、`ase_shell` | Java AIDL 接口、实现类（raw class name）与方法签名 |
 | **静态层** | `native_aidl.txt`、`accessible_native_aidl.txt` | `native_analyzer` | `post_analyzer`、`diff_analyzer`、`ase_shell` | Native AIDL 接口、`.so`、backend、`onTransact` 与还原的方法签名 |
-| **索引层** | `dex_index.db`（SQLite） | `java_analyzer`（`DexExportMain`） | 全量 Class Diff / SCA / 调用图查询 | 单固件全量 DEX 离线特征库（容器、类、逐方法指纹、字符串倒排、类级调用边） |
+| **索引层** | `dex_index.db`（SQLite） | `java_analyzer`（`DexExportMain`） | `diff_analyzer` / 全量 Class Diff / SCA / 调用图查询 | 单固件全量 DEX 离线特征库（容器、类、逐方法指纹与指令数、字符串倒排、类级调用边） |
 | **对账层** | `unresolved_accessible_services.txt` | `post_analyzer` | 人工审计 / `runner.py` | 实机可达但未匹配到 Java/Native AIDL 的盲区服务 |
-| **差异层** | `diff.json`（`schema_version: 3`） | `diff_analyzer` | 下游漏洞扫描器 / 人工审计 | 双 dump 结构化差异报告 |
+| **差异层** | `diff.json`（`schema_version: 4`） | `diff_analyzer` | 下游漏洞扫描器 / 人工审计 | 双 dump 结构化差异与相似度报告 |
 
 ---
 
 ## 4. 核心模块架构详解
 
-### 4.1 编排入口：`run.sh`
-- 统一串联采集与各分析阶段，支持 `--collect-only`、`--analyze-only`、`--probe-only`、`--dex-export` 以及各阶段跳过开关。
+### 4.1 编排入口：`run.sh` / `run.bat`
+- 统一串联采集与各分析阶段（Windows 提供同参数的 `run.bat`），支持 `--collect-only`（自动附带 `--skip-probe`）、`--analyze-only`、`--probe-only`（仅重跑依赖可达服务的阶段）、`--dex-export` 以及各阶段跳过开关。
 - 自动检测 adb 设备、按需触发 `java_analyzer` JAR 构建，保证开箱即用。
 
 ### 4.2 采集与探测：`collector`
@@ -121,20 +121,14 @@ flowchart TD
    - `ComponentAnalyzer` 识别 `exported=true && enabled!=false` 且权限未定义或保护级别不足（非 `signature|privileged|system|internal|preinstalled`）的组件写入 `accessible_comp.json`；检测到缺少 `exported` 字段的旧缓存时自动触发重扫。
 2. **Java AIDL 搜索（`aidl/` + `jadx/`）**：
    - 扫描 `packages/android/` 及 `apex/*/javalib/`（跳过软链接防重复加载），识别 AIDL 三件套（`Default` / `Stub` / `Stub.Proxy`），沿继承链 BFS 定位实现类并保留底层原始类名（如 `$1`），默认按 `service_list.txt` 过滤（`--ignore-registered` 可全量输出），并结合 `accessible_services.txt` 标记 `[accessible=1|0|unknown]`。
-3. **类级/方法级字节码差异引擎（`classdiff/ClassDiffMain.java`）**：
-   - 基于 `smali-dexlib2` 的按需延迟索引架构（`SideIndex`）：仅对 `wanted` 目标类计算指纹，控制大 dump 内存占用（默认 `-Xmx4g`，可通过 `ASE_CLASS_DIFF_XMX` 调整）。
-   - **逐方法指纹（`computeMethodHashes` + `methodBodyHash`）**：对每个非 synthetic 方法构建抗噪声字节码指纹，再聚合为类级 `bodyHash`：
-     - 过滤 `nop` 与寄存器间 `move*`，基于过滤后指令序列构建 `TreeMap` 地址索引映射分支偏移与 `try/catch`；
+3. **全量 DEX 特征库导出引擎（`dexexport/DexExportMain.java` + `DexFingerprint.java`）**：
+   - 基于 `smali-dexlib2` 逐容器流式扫描 `packages/**/*.apk`、`packages/**/*.jar` 与 `apex/*/javalib/*.jar`（跳过软链接与 `auto_generated_rro_product`），原子写入单文件 SQLite 数据库 `<workspace>/dex_index.db`。
+   - **逐方法抗噪指纹（`DexFingerprint`）**：
+     - 过滤 `nop` 与寄存器间 `move*`，基于过滤后指令序列构建地址索引映射分支偏移与 `try/catch`；
      - 归并 DEX 编码宽度变体（`/range`、`/2addr`、`/lit8`、`/lit16`、`const-string/jumbo`、`goto/*`、`const/*`、`const-wide/*`）；
      - 归一化编译器/R8 合成符号（`$$ExternalSynthetic*`、`lambda$...$N`、`access$N`、`$r8$*`、`-$$Nest$*`）及非标准库的 R8 短混淆类名/方法名/字段名（仅豁免 `java/`、`javax/`、`kotlin/`、`dalvik/` 等标准库）；
      - 将 Android `0x01`/`0x7f` 资源 ID 常量归一化为 `#RES`。
-   - **薄壳内部类补盲**：
-     - Binder 侧：对 `$` 内部类（如 `$BinderService`、`$Stub`），自身未变时逐级回退比对其外部类（enclosing class），命中时输出 `enclosing` 字段；
-     - 组件侧：基于 DEX 原始 `$` 描述符，仅当内部类方法体实际引用了外部类方法/字段时才回退检查外部类，避免 `Settings$*Activity` 等静态命名空间子类误报。
-   - **`{impl, enclosing}` 调用图传播**：
-     - 保留 `access$` / `-$$Nest$` 桥接边，构建类内及指向外部类的轻量调用图；
-     - Binder 侧从实现类方法出发 BFS，计算受影响的 `changed_methods`；
-     - 组件侧按组件类型从不可混淆的框架入口回调（`onCreate`/`onNewIntent`/`onStartCommand`/`onBind`/`onReceive`/`query`/`call` 等）出发 BFS，判定 `entrypoint_changed`。
+   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`）、`methods`（`exact_body_hash`、`insn_count`）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）及 `call_edges`，直接供 `diff_analyzer` 秒级离线查询。
 
 ### 4.4 Native 静态分析：`native_analyzer`
 零第三方 Python 依赖，扫描各分区与 `apex/`（去重软链接）的 ELF 二进制：
@@ -145,16 +139,21 @@ flowchart TD
 ### 4.5 盲区对账：`post_analyzer`
 读取 `accessible_services.txt`、`accessible_service_aidl.txt`、`accessible_native_aidl.txt` 执行差集对账，输出实机可达但静态未还原出 AIDL 的盲区服务（标记 `no_aidl_matched` 或 `empty_descriptor`），并在终端打印覆盖率汇总。
 
-### 4.6 双固件差异分析：`diff_analyzer`
-纯 Python 实现（`diff.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db` 完成类级/方法级差异分析（无需启动 JVM 重解析 APK/JAR），默认原子写入 `<candidate>/diff.json`（`schema_version: 3`）：
+### 4.6 双固件差异与相似度分析：`diff_analyzer`
+纯 Python 实现（`diff.py` + `resource_similarity.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db` 完成类级/方法级差异与相似度分析（无需启动 JVM 重解析 APK/JAR），默认原子写入 `<candidate>/diff.json`（`schema_version: 4`）：
 
-- **Fail-Closed 产物校验**：任一侧缺失所需产物（含空文件、未落盘的 APEX 模块、非探针格式的 `accessible_services.txt`）默认报错退出（exit 2）；仅显式 `--ignore-missing` 时继续并标记 `unavailable`。
-- **APK SHA256 运行期剪枝**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；不对 `framework/*.jar` 与 APEX `javalib` 做哈希。
+- **Fail-Closed 与 `dex_index.db` 强校验**：双侧 `dex_index.db` 为强依赖，缺失或为空时报错退出（exit 2）且**不可被 `--ignore-missing` 跳过**；对旧库缺失 `idx_strings_class` 的情况通过 `PRAGMA index_list` 自动检测并走单次扫描预取（`prefetch_strings()`）。其他产物缺失默认报错，仅显式 `--ignore-missing` 时标记 `unavailable`。
+- **APK SHA256 运行期剪枝与跨包隔离**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；组件类比对与回填严格按 `(package, className)` 隔离并统一支持 `activity-alias → targetActivity`，避免跨包同名三方/AndroidX 组件类串扰。
+- **类级/包级 DEX 相似度与两层 APK 资源相似度**：
+  - **类级相似度（公式 B）**：`0.70 × 方法指令数加权匹配 + 0.15 × 字符串 Jaccard + 0.15 × 调用边 Jaccard`（按非空维度重归一），输出于组件 `entrypoint_changed`/`changed` 对象与 `binder.changed[].impl.similarity`；
+  - **整包 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；
+  - **整包两层资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：第一层扫描 ZIP Central Directory（零解压）做 CRC 精确匹配与 `(ext, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，纯 Python 解析 `resources.arsc`（含 split APK 合并、`FLAG_SPARSE`/`FLAG_OFFSET16`/`FLAG_COMPACT` 与 `typeIdOffset`）、AXML（归一化 `0x01`/`0x7f` 资源 ID）及文本 `assets/**`，综合 `0.40 × arsc + 0.60 × files`；
+  - **舍入规则**：保留 3 位小数，真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）。
 - **精简、面向下游扫描器的五段式 Schema**：
   1. `files`：基线与候选路径；
-  2. `packages`：`added`/`removed` 仅列包名；`uid_changed` 仅记录跨 `10000` 边界或 `< 10000` 内部变化（`value`/`old`）；`changed` 按包聚合，包级变更（`uses_permissions_*`、`protected_broadcasts_*`、`unresolved_classes`）与 `components` 平级；`components` 内将**入口回调变化（`entrypoint_changed`）**与**其余变化（`changed`，排除不涉及可达性变化的纯清单改动）**互斥拆分；
+  2. `packages`：`added`/`removed` 仅列包名；`uid_changed` 仅记录跨 `10000` 边界或 `< 10000` 内部变化（`value`/`old`）；`changed` 按包聚合，包含整包 `similarity` 与 `resources_similarity`，包级变更（`uses_permissions_*`、`protected_broadcasts_*`、`unresolved_classes`）与 `components` 平级；`components` 内将**入口回调变化（`entrypoint_changed`）**与**其余变化（`changed`，排除不涉及可达性变化的纯清单改动）**互斥拆分为对象数组 `[{"name", "similarity"?}]`；
   3. `permissions`：基于 `permissions/permissions.txt`，`definitions.added/removed` 仅列权限名，`changed` 以 `value`/`old` 记录变化字段；
-  4. `binder`：`added`/`removed`、`newly_accessible`/`newly_blocked`（最终可达/不可达集合）置于 `changed` 之前；`changed` 统一收敛接口增删改及纯 `body_changed` Java 服务，通过 `impl.status`（类级兜底）+ `methods_changed`（精确到 `service_aidl.txt` 原始签名的接口方法级变化）形成两层信号，Native 接口同步记录 `so`/`backend` 变化并忽略 `onTransact` 与方法地址前缀；
+  4. `binder`：`added`/`removed`、`newly_accessible`/`newly_blocked`（最终可达/不可达集合）置于 `changed` 之前；`changed` 统一收敛接口增删改及纯 `body_changed` Java 服务，支持薄壳内部类 `enclosing` 回退与自定义父类 2 跳 `super` 回退，通过 `impl.status` + `impl.similarity`（类级）+ `methods_changed`（精确到 `service_aidl.txt` 原始签名的接口方法级变化）形成分层信号；Native 接口同步记录 `so`/`backend` 变化与同路径二进制 `so_changed` SHA-256 变更；
   5. `apex`：仅输出新增/删除模块（含无依赖 protobuf varint 解析的 `version`、去重嵌套目录后的确定性 `digest` 与文件列表）。
 
 ### 4.7 设备端探针与动态验证：`AttackSurfaceExplorer`
@@ -177,8 +176,8 @@ flowchart TD
 |---|---|
 | **按需构建（Zero Binary Tracking）** | 仓库不提交 `app-release.apk` 与 `analyzer-1.0.0-all.jar`；`collector`、`runner.py`、`analyzer.sh` 均在产物缺失或源码更新时自动触发 Gradle 构建 |
 | **安全与权限边界** | 设备端不要求 root；`DataProvider` 校验调用方 UID；`ScriptExecutionService` 受 `DUMP` 权限保护、`:runner` 进程隔离、动态 DEX 只读、`result_file` 路径白名单；`ase_shell` 词法路径隔离 |
-| **降噪与分层信号** | `diff_analyzer` 结合指令编码归一化、合成符号归一化、资源 ID 归一化、R8 短混淆符号归一化，消除编译与混淆伪变化；同时用类级 `body_changed` 兜底 + `methods_changed`/`entrypoint_changed` 精准分层 |
-| **容错与降级** | 非 root `adb pull` 失败容错与详细报错；探针不可用时降级为纯静态分析；`c++filt` 缺失时告警跳过签名还原；`diff_analyzer` 默认 Fail-Closed，支持 `--ignore-missing` 显式降级 |
+| **降噪与量化信号** | `diff_analyzer` 结合指令编码归一化、合成符号归一化、资源 ID 归一化、R8 短混淆符号归一化消除伪变化；按 `(package, className)` 隔离跨包组件类；提供类/包 DEX 相似度与两层资源相似度，并用 `body_changed` + `methods_changed`/`entrypoint_changed` 精准分层 |
+| **容错与降级** | 非 root `adb pull` 失败容错与详细报错；探针不可用时降级为纯静态分析；`c++filt` 缺失时告警跳过签名还原；`diff_analyzer` 对 `dex_index.db` 强制校验，其他产物默认 Fail-Closed 并支持 `--ignore-missing` 显式降级 |
 
 ---
 

@@ -48,10 +48,10 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 | 模块 | 职责 | 文档 |
 |------|------|------|
 | `collector` | adb 采集固件与运行元数据；调用 BinderProber 生成 `accessible_services.txt` | [collector/README.md](collector/README.md) |
-| `java_analyzer` | JADX/dexlib2 分析组件权限、Java AIDL，并提供类差异 helper | [java_analyzer/README.md](java_analyzer/README.md) |
+| `java_analyzer` | JADX/dexlib2 分析组件权限、Java AIDL，并导出全量 DEX 特征库 `dex_index.db` | [java_analyzer/README.md](java_analyzer/README.md) |
 | `native_analyzer` | 扫描 ELF 二进制，提取 Native AIDL、backend、so、onTransact | [native_analyzer/README.md](native_analyzer/README.md) |
 | `post_analyzer` | 对账实机可达服务与 Java/Native 结果，提取盲区服务 | [post_analyzer/README.md](post_analyzer/README.md) |
-| `diff_analyzer` | 比较两个 dump，输出 `diff.json`（包/组件/权限/Binder/APEX/方法体） | [diff_analyzer/README.md](diff_analyzer/README.md) |
+| `diff_analyzer` | 基于 `dex_index.db` 比较两个 dump，输出 `diff.json`（包/组件/权限/Binder/APEX/方法体/DEX 与资源相似度） | [diff_analyzer/README.md](diff_analyzer/README.md) |
 | `ase_shell` | dump 目录交互式检索 | [ase_shell/README.md](ase_shell/README.md) |
 | `AttackSurfaceExplorer` | 设备端 Binder 探测 + 动态 Java/DEX 脚本验证 | [AttackSurfaceExplorer/README.md](AttackSurfaceExplorer/README.md) |
 
@@ -137,7 +137,7 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump>
 # 默认输出 <candidate>/diff.json
 ```
 
-差异报告结构、类级方法体检测、缺失产物策略见 [diff_analyzer/README.md](diff_analyzer/README.md)。
+差异报告结构（`schema_version: 4`）、`dex_index.db` 强校验、类/包 DEX 相似度与两层 APK 资源相似度见 [diff_analyzer/README.md](diff_analyzer/README.md)。
 
 ### 动态验证
 
@@ -157,10 +157,10 @@ python3 AttackSurfaceExplorer/runner.py \
 ├── run.sh                    # 一键全流程（macOS/Linux）
 ├── run.bat                   # 一键全流程（Windows）
 ├── collector/                # 固件采集 + BinderProber
-├── java_analyzer/            # 组件权限 + Java AIDL + 类差异 helper
+├── java_analyzer/            # 组件权限 + Java AIDL + DEX 特征库导出
 ├── native_analyzer/          # Native AIDL 扫描
 ├── post_analyzer/            # 盲区服务对账
-├── diff_analyzer/            # 双 dump 差异
+├── diff_analyzer/            # 双 dump 差异与相似度分析（DEX / 资源）
 ├── ase_shell/                # dump 交互式检索
 └── AttackSurfaceExplorer/    # 设备端探针与动态验证
 ```

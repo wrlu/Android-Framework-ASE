@@ -122,8 +122,8 @@ android.app.ILocaleManager.getApplicationLocales(java.lang.String, int):android.
   - `containers`：容器路径、包/模块名、类型（`apk`/`framework_jar`/`apex_jar`）、SHA256、DEX 数与类数
   - `symbols`：跨类调用目标符号字典表（`id` ↔ `desc`）
   - `classes`：全量类描述符、父类、接口、访问标志、混淆标记、方法/字段数、`exact_hash`、`fuzzy_hash`（全混淆无关）、`string_hash`
-  - `methods`：逐方法 `exact_body_hash`
-  - `class_strings`：高区分度字符串常量（长度 `>= 6` 且非纯数字）倒排哈希表
+  - `methods`：逐方法 `exact_body_hash` 与 `insn_count`（支撑类级相似度指令数加权）
+  - `class_strings`：高区分度字符串常量（长度 `>= 6` 且非纯数字）倒排哈希表（含 `idx_strings_class` 与 `idx_strings_hash` 索引）
   - `call_edges`：类级跨类调用边 `(caller_class_id, callee_sym_id)`（排除自环与标准库）
 - 指纹引擎（`DexFingerprint`）：过滤 `nop` / 寄存器间 `move*`、归并 DEX 指令宽度变体、归一化合成符号与非标准库 R8 短混淆符号、将 Android 资源 ID 归一化为 `#RES`；直接支撑 `diff_analyzer` 的类级/方法级差异分析。
 
