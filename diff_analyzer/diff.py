@@ -2584,7 +2584,7 @@ def main(argv=None):
         else candidate / 'diff.json'
 
     report = {
-        'schema_version': 4,
+        'schema_version': 5,
         'generated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
         'files': {'baseline': str(baseline), 'candidate': str(candidate)},
     }

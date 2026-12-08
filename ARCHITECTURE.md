@@ -27,7 +27,7 @@ flowchart TD
         Raw["packages/ · apex/ · system|vendor|.../\nservice_list.txt · permissions/ · accessible_services.txt"]
         StaticOut["all_comp.json · accessible_comp.json\nservice_aidl.txt · native_aidl.txt\naccessible_*_aidl.txt"]
         PostOut["unresolved_accessible_services.txt"]
-        DiffOut["diff.json (schema v4)"]
+        DiffOut["diff.json (schema v5)"]
     end
 
     subgraph Phase2["Phase 2: 静态分析"]
@@ -99,7 +99,7 @@ flowchart TD
 | **静态层** | `native_aidl.txt`、`accessible_native_aidl.txt` | `native_analyzer` | `post_analyzer`、`diff_analyzer`、`ase_shell` | Native AIDL 接口、`.so`、backend、`onTransact` 与还原的方法签名 |
 | **索引层** | `dex_index.db`（SQLite） | `java_analyzer`（`DexExportMain`） | `diff_analyzer` / 全量 Class Diff / SCA / 调用图查询 | 单固件全量 DEX 离线特征库（容器、类、逐方法指纹与指令数、字符串倒排、类级调用边） |
 | **对账层** | `unresolved_accessible_services.txt` | `post_analyzer` | 人工审计 / `runner.py` | 实机可达但未匹配到 Java/Native AIDL 的盲区服务 |
-| **差异层** | `diff.json`（`schema_version: 4`） | `diff_analyzer` | 下游漏洞扫描器 / 人工审计 | 双 dump 结构化差异与相似度报告 |
+| **差异层** | `diff.json`（`schema_version: 5`） | `diff_analyzer` | 下游漏洞扫描器 / 人工审计 | 双 dump 结构化差异与相似度报告 |
 
 ---
 
@@ -140,7 +140,7 @@ flowchart TD
 读取 `accessible_services.txt`、`accessible_service_aidl.txt`、`accessible_native_aidl.txt` 执行差集对账，输出实机可达但静态未还原出 AIDL 的盲区服务（标记 `no_aidl_matched` 或 `empty_descriptor`），并在终端打印覆盖率汇总。
 
 ### 4.6 双固件差异与相似度分析：`diff_analyzer`
-纯 Python 实现（`diff.py` + `resource_similarity.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db` 完成类级/方法级差异与相似度分析（无需启动 JVM 重解析 APK/JAR），默认原子写入 `<candidate>/diff.json`（`schema_version: 4`）：
+纯 Python 实现（`diff.py` + `resource_similarity.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db` 完成类级/方法级差异与相似度分析（无需启动 JVM 重解析 APK/JAR），默认原子写入 `<candidate>/diff.json`（`schema_version: 5`）：
 
 - **Fail-Closed 与 `dex_index.db` 强校验**：双侧 `dex_index.db` 为强依赖，缺失或为空时报错退出（exit 2）且**不可被 `--ignore-missing` 跳过**；对旧库缺失 `idx_strings_class` 的情况通过 `PRAGMA index_list` 自动检测并走单次扫描预取（`prefetch_strings()`）。其他产物缺失默认报错，仅显式 `--ignore-missing` 时标记 `unavailable`。
 - **APK SHA256 运行期剪枝与跨包隔离**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；组件类比对与回填严格按 `(package, className)` 隔离并统一支持 `activity-alias → targetActivity`，避免跨包同名三方/AndroidX 组件类串扰。

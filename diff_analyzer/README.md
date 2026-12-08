@@ -55,7 +55,7 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump> --ignore-missing
 
 ## 输出结构
 
-当前 `schema_version` 为 `4`：
+当前 `schema_version` 为 `5`：
 
 ```text
 schema_version
