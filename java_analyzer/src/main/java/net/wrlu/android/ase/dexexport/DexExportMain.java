@@ -33,13 +33,18 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipFile;
 
 /**
  * Exports all DEX containers in an ASE workspace into a self-contained SQLite
@@ -53,6 +58,11 @@ public final class DexExportMain {
     private static final int SCHEMA_VERSION = 3;
     private static final int BATCH_LIMIT = 4000;
     private static final int MIN_INDEXED_STRING_LEN = 6;
+    // API 35 opcodes cover modern DEX 035-040 instructions including invoke-polymorphic /
+    // invoke-custom / const-method-handle / const-method-type (0xfa-0xff), which
+    // Opcodes.getDefault() (API 20) misaligns on VarHandle/MethodHandle methods.
+    private static final Opcodes DEX_OPCODES = Opcodes.forApi(35);
+    private static final Pattern ROOT_DEX_ENTRY = Pattern.compile("classes\\d*\\.dex");
 
     public static void main(String[] args) throws Exception {
         if (args.length < 1) {
@@ -161,24 +171,14 @@ public final class DexExportMain {
                     int dexCount = 0;
                     int containerClassCount = 0;
                     try {
-                        MultiDexContainer<? extends DexBackedDexFile> container =
-                                DexFileFactory.loadDexContainer(spec.path.toFile(), Opcodes.getDefault());
-                        List<String> entryNames = new ArrayList<>(container.getDexEntryNames());
-                        Collections.sort(entryNames);
+                        List<NamedDexEntry> dexEntries = loadContainerDexEntries(spec.path, spec.relPath);
 
                         // Pre-index synthetic methods and $$ExternalSynthetic* lambda classes
                         // across this container so they can be folded into their calling host methods.
                         Map<String, Method> containerSynthMethods = new HashMap<>();
                         Map<String, List<Method>> containerExtLambdas = new HashMap<>();
-                        List<MultiDexContainer.DexEntry<? extends DexBackedDexFile>> dexEntries = new ArrayList<>();
-                        for (String entryName : entryNames) {
-                            MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry =
-                                    container.getEntry(entryName);
-                            if (entry == null) {
-                                continue;
-                            }
-                            dexEntries.add(entry);
-                            for (ClassDef classDef : entry.getDexFile().getClasses()) {
+                        for (NamedDexEntry entry : dexEntries) {
+                            for (ClassDef classDef : entry.dexFile.getClasses()) {
                                 String cdesc = classDef.getType();
                                 if (DexFingerprint.isExternalSyntheticClass(cdesc)) {
                                     List<Method> lambdaMethods = new ArrayList<>();
@@ -202,10 +202,10 @@ public final class DexExportMain {
                             }
                         }
 
-                        for (MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry : dexEntries) {
-                            String entryName = entry.getEntryName();
+                        for (NamedDexEntry entry : dexEntries) {
+                            String entryName = entry.entryName;
                             dexCount++;
-                            for (ClassDef classDef : entry.getDexFile().getClasses()) {
+                            for (ClassDef classDef : entry.dexFile.getClasses()) {
                                 String desc = classDef.getType();
                                 if (DexFingerprint.isExternalSyntheticClass(desc)) {
                                     continue;
@@ -737,6 +737,53 @@ public final class DexExportMain {
             throw e;
         } catch (Exception e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    private static List<NamedDexEntry> loadContainerDexEntries(Path containerPath, String relPath)
+            throws IOException {
+        List<NamedDexEntry> result = new ArrayList<>();
+        try (ZipFile zipFile = new ZipFile(containerPath.toFile())) {
+            List<ZipEntry> rootDexes = new ArrayList<>();
+            Enumeration<? extends ZipEntry> entries = zipFile.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry ze = entries.nextElement();
+                if (!ze.isDirectory() && ROOT_DEX_ENTRY.matcher(ze.getName()).matches()) {
+                    rootDexes.add(ze);
+                }
+            }
+            rootDexes.sort(Comparator.comparing(ZipEntry::getName));
+            for (ZipEntry ze : rootDexes) {
+                try (InputStream is = zipFile.getInputStream(ze)) {
+                    byte[] data = is.readAllBytes();
+                    result.add(new NamedDexEntry(ze.getName(), new DexBackedDexFile(DEX_OPCODES, data)));
+                } catch (Exception e) {
+                    logger.warn("DexExport: failed to parse {}!{}: {}", relPath, ze.getName(), e.getMessage());
+                }
+            }
+            return result;
+        } catch (ZipException notAZip) {
+            MultiDexContainer<? extends DexBackedDexFile> container =
+                    DexFileFactory.loadDexContainer(containerPath.toFile(), DEX_OPCODES);
+            List<String> entryNames = new ArrayList<>(container.getDexEntryNames());
+            Collections.sort(entryNames);
+            for (String name : entryNames) {
+                MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry = container.getEntry(name);
+                if (entry != null) {
+                    result.add(new NamedDexEntry(name, entry.getDexFile()));
+                }
+            }
+            return result;
+        }
+    }
+
+    private static final class NamedDexEntry {
+        final String entryName;
+        final DexBackedDexFile dexFile;
+
+        NamedDexEntry(String entryName, DexBackedDexFile dexFile) {
+            this.entryName = entryName;
+            this.dexFile = dexFile;
         }
     }
 
