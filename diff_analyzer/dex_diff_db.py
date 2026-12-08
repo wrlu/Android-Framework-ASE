@@ -24,7 +24,7 @@ try:
 except ImportError:
     import resource_similarity
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _BATCH_SIZE = 500
 _INSERT_BATCH = 4000
 
@@ -64,6 +64,12 @@ def _has_strings_class_index(conn):
 
 def _has_method_simhash(conn):
     return any(row[1] == 'simhash' for row in conn.execute("PRAGMA table_info('methods')"))
+
+
+def _has_fields_table(conn):
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
+    ).fetchone())
 
 
 def _read_db_schema_version(conn):
@@ -115,16 +121,16 @@ def _package_kind(containers_a, containers_b):
 
 
 def _load_package_classes(conn, containers):
-    """Return {desc: (class_id, rel_path, exact_hash, fuzzy_hash, is_obfuscated, method_count)}."""
+    """Return {desc: (class_id, rel_path, exact_hash, fuzzy_hash, is_obfuscated, method_count, field_count)}."""
     mapping = {}
     for cid, rel_path, _kind, _sha in containers:
-        for cls_id, desc, exact_hash, fuzzy_hash, is_obf, mcnt in conn.execute(
-                'SELECT id, desc, exact_hash, fuzzy_hash, is_obfuscated, method_count '
+        for cls_id, desc, exact_hash, fuzzy_hash, is_obf, mcnt, fcnt in conn.execute(
+                'SELECT id, desc, exact_hash, fuzzy_hash, is_obfuscated, method_count, field_count '
                 'FROM classes WHERE container_id = ?', (cid,)):
             if desc not in mapping:
                 mapping[desc] = (
                     cls_id, rel_path, exact_hash, fuzzy_hash,
-                    int(is_obf or 0), int(mcnt or 0),
+                    int(is_obf or 0), int(mcnt or 0), int(fcnt or 0),
                 )
     return mapping
 
@@ -152,6 +158,22 @@ def _batch_load_methods(conn, class_ids, has_simhash):
         else:
             for cid, name, proto, h, insn in conn.execute(sql, chunk):
                 result[cid][(name, proto)] = (h, max(1, insn or 0), None)
+    return result
+
+
+def _batch_load_fields(conn, class_ids, has_fields):
+    """Return {class_id: {name: (type_desc, access_flags, value_hash)}}."""
+    result = {cid: {} for cid in class_ids}
+    if not class_ids or not has_fields:
+        return result
+    ids = list(class_ids)
+    for i in range(0, len(ids), _BATCH_SIZE):
+        chunk = ids[i:i + _BATCH_SIZE]
+        placeholders = ','.join('?' * len(chunk))
+        for cid, name, type_desc, access_flags, value_hash in conn.execute(
+                f'SELECT class_id, name, type_desc, access_flags, value_hash '
+                f'FROM fields WHERE class_id IN ({placeholders})', chunk):
+            result[cid][name] = (type_desc, access_flags, value_hash)
     return result
 
 
@@ -231,6 +253,7 @@ def _create_schema(conn):
             status            TEXT NOT NULL,
             similarity        REAL NOT NULL,
             method_sim        REAL,
+            field_sim         REAL,
             string_sim        REAL,
             edge_sim          REAL,
             is_obfuscated     INTEGER NOT NULL,
@@ -239,7 +262,11 @@ def _create_schema(conn):
             methods_total     INTEGER NOT NULL,
             methods_changed   INTEGER NOT NULL,
             methods_added     INTEGER NOT NULL,
-            methods_removed   INTEGER NOT NULL
+            methods_removed   INTEGER NOT NULL,
+            fields_total      INTEGER NOT NULL,
+            fields_changed    INTEGER NOT NULL,
+            fields_added      INTEGER NOT NULL,
+            fields_removed    INTEGER NOT NULL
         );
 
         CREATE TABLE methods (
@@ -253,6 +280,16 @@ def _create_schema(conn):
             insn_count_b      INTEGER,
             is_entrypoint     INTEGER NOT NULL
         );
+
+        CREATE TABLE fields (
+            id                INTEGER PRIMARY KEY,
+            class_id          INTEGER NOT NULL REFERENCES classes(id),
+            name              TEXT NOT NULL,
+            type_desc         TEXT NOT NULL,
+            access_flags      INTEGER NOT NULL,
+            status            TEXT NOT NULL,
+            is_static         INTEGER NOT NULL
+        );
     """)
 
 
@@ -265,18 +302,22 @@ def _create_indexes(conn):
         CREATE INDEX idx_classes_status ON classes(status);
         CREATE INDEX idx_methods_class_sim ON methods(class_id, similarity);
         CREATE INDEX idx_methods_name ON methods(name);
+        CREATE INDEX idx_fields_class ON fields(class_id);
+        CREATE INDEX idx_fields_name ON fields(name);
+        CREATE INDEX idx_fields_status ON fields(status);
     """)
 
 
-def _flush_batches(conn, class_rows, method_rows):
+def _flush_batches(conn, class_rows, method_rows, field_rows):
     if class_rows:
         conn.executemany(
             'INSERT INTO classes('
             'id, package_id, desc, old_desc, container_a, container_b, status, '
-            'similarity, method_sim, string_sim, edge_sim, is_obfuscated, '
+            'similarity, method_sim, field_sim, string_sim, edge_sim, is_obfuscated, '
             'is_component, is_binder_impl, methods_total, methods_changed, '
-            'methods_added, methods_removed) '
-            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'methods_added, methods_removed, fields_total, fields_changed, '
+            'fields_added, fields_removed) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             class_rows,
         )
         class_rows.clear()
@@ -289,6 +330,14 @@ def _flush_batches(conn, class_rows, method_rows):
             method_rows,
         )
         method_rows.clear()
+    if field_rows:
+        conn.executemany(
+            'INSERT INTO fields('
+            'id, class_id, name, type_desc, access_flags, status, is_static) '
+            'VALUES(?,?,?,?,?,?,?)',
+            field_rows,
+        )
+        field_rows.clear()
 
 
 def build_dex_diff_db(
@@ -348,6 +397,8 @@ def build_dex_diff_db(
         has_idx_b = _has_strings_class_index(conn_b)
         has_sim_a = _has_method_simhash(conn_a)
         has_sim_b = _has_method_simhash(conn_b)
+        has_fields_a = _has_fields_table(conn_a)
+        has_fields_b = _has_fields_table(conn_b)
         schema_a = _read_db_schema_version(conn_a)
         schema_b = _read_db_schema_version(conn_b)
 
@@ -546,13 +597,16 @@ def build_dex_diff_db(
         next_pkg_id = 1
         next_cls_id = 1
         next_meth_id = 1
+        next_field_id = 1
         class_rows = []
         method_rows = []
+        field_rows = []
         pkg_rows = []
 
         total_pkgs_changed = 0
         total_classes_written = 0
         total_methods_written = 0
+        total_fields_written = 0
         plans_with_changes = sum(1 for p in pkg_plans if p['changed_pairs'] or p['renamed_pairs']
                                  or p['added_classes'] or p['removed_classes'])
         written_changed_pkgs = 0
@@ -573,11 +627,15 @@ def build_dex_diff_db(
                 cb_ids = [vb[0] for _d, _va, vb in changed_pairs]
                 methods_a_map = _batch_load_methods(conn_a, ca_ids, has_sim_a)
                 methods_b_map = _batch_load_methods(conn_b, cb_ids, has_sim_b)
+                fields_a_map = _batch_load_fields(conn_a, ca_ids, has_fields_a)
+                fields_b_map = _batch_load_fields(conn_b, cb_ids, has_fields_b)
                 callees_a_map = _batch_load_callees(conn_a, ca_ids, sym_a)
                 callees_b_map = _batch_load_callees(conn_b, cb_ids, sym_b)
             else:
                 methods_a_map = {}
                 methods_b_map = {}
+                fields_a_map = {}
+                fields_b_map = {}
                 callees_a_map = {}
                 callees_b_map = {}
 
@@ -591,10 +649,12 @@ def build_dex_diff_db(
                 next_cls_id += 1
                 total_classes_written += 1
 
-                cid_a, rel_a, _ea, _fa, _obf_a, _mc_a = va
-                cid_b, rel_b, _eb, _fb, obf_b, _mc_b = vb
+                cid_a, rel_a, _ea, _fa, _obf_a, _mc_a, _fc_a = va
+                cid_b, rel_b, _eb, _fb, obf_b, _mc_b, _fc_b = vb
                 ma = methods_a_map.get(cid_a) or {}
                 mb = methods_b_map.get(cid_b) or {}
+                fa = fields_a_map.get(cid_a) or {}
+                fb = fields_b_map.get(cid_b) or {}
                 sa_set = strings_a.get(cid_a) or set()
                 sb_set = strings_b.get(cid_b) or set()
                 ea_set = callees_a_map.get(cid_a) or set()
@@ -662,22 +722,67 @@ def build_dex_diff_db(
                         next_meth_id += 1
                         total_methods_written += 1
 
+                # Field diff (literals + object-reference initializers)
+                all_fnames = sorted(set(fa) | set(fb))
+                matched_f = 0
+                cf_chg = 0
+                cf_add = 0
+                cf_rem = 0
+                for fname in all_fnames:
+                    fva = fa.get(fname)
+                    fvb = fb.get(fname)
+                    if fva is not None and fvb is not None:
+                        if fva == fvb:
+                            matched_f += 1
+                        else:
+                            cf_chg += 1
+                            ftype_b, fflags_b, _fvh_b = fvb
+                            field_rows.append((
+                                next_field_id, cls_id, fname, ftype_b, fflags_b,
+                                'changed', 1 if (fflags_b & 0x8) else 0,
+                            ))
+                            next_field_id += 1
+                            total_fields_written += 1
+                    elif fvb is not None:
+                        cf_add += 1
+                        ftype_b, fflags_b, _fvh_b = fvb
+                        field_rows.append((
+                            next_field_id, cls_id, fname, ftype_b, fflags_b,
+                            'added', 1 if (fflags_b & 0x8) else 0,
+                        ))
+                        next_field_id += 1
+                        total_fields_written += 1
+                    else:
+                        cf_rem += 1
+                        ftype_a, fflags_a, _fvh_a = fva
+                        field_rows.append((
+                            next_field_id, cls_id, fname, ftype_a, fflags_a,
+                            'removed', 1 if (fflags_a & 0x8) else 0,
+                        ))
+                        next_field_id += 1
+                        total_fields_written += 1
+
                 dims = []
                 method_sim_val = None
+                field_sim_val = None
                 string_sim_val = None
                 edge_sim_val = None
                 if total_mw > 0:
                     method_sim_raw = matched_mw / total_mw
                     method_sim_val = round_similarity(method_sim_raw)
-                    dims.append((0.70, method_sim_raw))
+                    dims.append((0.60, method_sim_raw))
+                if all_fnames:
+                    field_sim_raw = matched_f / len(all_fnames)
+                    field_sim_val = round_similarity(field_sim_raw)
+                    dims.append((0.15, field_sim_raw))
                 if sa_set or sb_set:
                     string_sim_raw = len(sa_set & sb_set) / len(sa_set | sb_set)
                     string_sim_val = round_similarity(string_sim_raw)
-                    dims.append((0.15, string_sim_raw))
+                    dims.append((0.125, string_sim_raw))
                 if ea_set or eb_set:
                     edge_sim_raw = len(ea_set & eb_set) / len(ea_set | eb_set)
                     edge_sim_val = round_similarity(edge_sim_raw)
-                    dims.append((0.15, edge_sim_raw))
+                    dims.append((0.125, edge_sim_raw))
 
                 if dims:
                     total_dim_w = sum(w for w, _ in dims)
@@ -686,6 +791,7 @@ def build_dex_diff_db(
                     cls_sim = 0.0
 
                 cm_total = len(all_mkeys)
+                cf_total = len(all_fnames)
                 pkg_m_total += cm_total
                 pkg_m_chg += cm_chg
                 pkg_m_add += cm_add
@@ -693,11 +799,14 @@ def build_dex_diff_db(
 
                 class_rows.append((
                     cls_id, pkg_id, desc, None, rel_a, rel_b, 'changed',
-                    cls_sim, method_sim_val, string_sim_val, edge_sim_val,
+                    cls_sim, method_sim_val, field_sim_val, string_sim_val, edge_sim_val,
                     obf_b, is_comp, is_binder, cm_total, cm_chg, cm_add, cm_rem,
+                    cf_total, cf_chg, cf_add, cf_rem,
                 ))
-                if len(class_rows) >= _INSERT_BATCH or len(method_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows)
+                if (len(class_rows) >= _INSERT_BATCH
+                        or len(method_rows) >= _INSERT_BATCH
+                        or len(field_rows) >= _INSERT_BATCH):
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
 
             for da, db, va, vb in plan['renamed_pairs']:
                 cls_id = next_cls_id
@@ -707,11 +816,12 @@ def build_dex_diff_db(
                 is_binder = 1 if db in binder_impl_descs else 0
                 class_rows.append((
                     cls_id, pkg_id, db, da, va[1], vb[1], 'renamed',
-                    1.0, 1.0, None, None,
+                    1.0, 1.0, 1.0 if vb[6] > 0 else None, None, None,
                     vb[4], is_comp, is_binder, vb[5], 0, 0, 0,
+                    vb[6], 0, 0, 0,
                 ))
                 if len(class_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows)
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
 
             for desc, vb in plan['added_classes']:
                 cls_id = next_cls_id
@@ -723,11 +833,12 @@ def build_dex_diff_db(
                 pkg_m_add += vb[5]
                 class_rows.append((
                     cls_id, pkg_id, desc, None, None, vb[1], 'added',
-                    0.0, None, None, None,
+                    0.0, None, None, None, None,
                     vb[4], is_comp, is_binder, vb[5], 0, vb[5], 0,
+                    vb[6], 0, vb[6], 0,
                 ))
                 if len(class_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows)
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
 
             for desc, va in plan['removed_classes']:
                 cls_id = next_cls_id
@@ -739,11 +850,12 @@ def build_dex_diff_db(
                 pkg_m_rem += va[5]
                 class_rows.append((
                     cls_id, pkg_id, desc, None, va[1], None, 'removed',
-                    0.0, None, None, None,
+                    0.0, None, None, None, None,
                     va[4], is_comp, is_binder, va[5], 0, 0, va[5],
+                    va[6], 0, 0, va[6],
                 ))
                 if len(class_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows)
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
 
             if plan['status'] == 'changed':
                 total_pkgs_changed += 1
@@ -755,7 +867,7 @@ def build_dex_diff_db(
                 pkg_m_total, pkg_m_chg, pkg_m_add, pkg_m_rem,
             ))
 
-        _flush_batches(out_conn, class_rows, method_rows)
+        _flush_batches(out_conn, class_rows, method_rows, field_rows)
         out_conn.executemany(
             'INSERT INTO packages('
             'id, name, kind, status, dex_similarity, resources_similarity, '
@@ -778,6 +890,7 @@ def build_dex_diff_db(
             ('changed_package_count', str(total_pkgs_changed)),
             ('class_row_count', str(total_classes_written)),
             ('method_row_count', str(total_methods_written)),
+            ('field_row_count', str(total_fields_written)),
         ]
         out_conn.executemany('INSERT INTO meta(key, value) VALUES(?,?)', meta_rows)
         if progress_cb is not None:
@@ -795,6 +908,7 @@ def build_dex_diff_db(
             'changed_packages': total_pkgs_changed,
             'classes_written': total_classes_written,
             'methods_written': total_methods_written,
+            'fields_written': total_fields_written,
         }
     finally:
         conn_a.close()
@@ -830,6 +944,10 @@ class DexDiffDbReader:
             }
         self._class_cache = {}
         self._methods_cache = {}
+        self._fields_cache = {}
+        self._has_fields = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
+        ).fetchone())
 
     def close(self):
         try:
@@ -884,3 +1002,17 @@ class DexDiffDbReader:
                 mapping[f'{name}{proto}'] = sim if status == 'changed' else None
         self._methods_cache[class_row_id] = mapping
         return mapping
+
+    def get_changed_fields(self, class_row_id):
+        """Return {'added': [...], 'removed': [...], 'changed': [...]} field names for a class."""
+        if class_row_id in self._fields_cache:
+            return self._fields_cache[class_row_id]
+        grouped = {'added': [], 'removed': [], 'changed': []}
+        if self._has_fields:
+            for name, status in self.conn.execute(
+                    'SELECT name, status FROM fields WHERE class_id = ? ORDER BY name',
+                    (class_row_id,)):
+                if status in grouped:
+                    grouped[status].append(name)
+        self._fields_cache[class_row_id] = grouped
+        return grouped

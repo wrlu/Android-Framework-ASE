@@ -2,15 +2,21 @@ package net.wrlu.android.ase.classdiff;
 
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.ExceptionHandler;
+import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MethodImplementation;
 import com.android.tools.smali.dexlib2.iface.TryBlock;
+import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.SwitchElement;
 import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload;
+import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.formats.ArrayPayload;
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
@@ -18,6 +24,22 @@ import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.iface.reference.Reference;
 import com.android.tools.smali.dexlib2.iface.reference.StringReference;
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference;
+import com.android.tools.smali.dexlib2.iface.value.ArrayEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.BooleanEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.ByteEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.CharEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.DoubleEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.EncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.EnumEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.FieldEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.FloatEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.IntEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.LongEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.MethodEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.NullEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.ShortEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.StringEncodedValue;
+import com.android.tools.smali.dexlib2.iface.value.TypeEncodedValue;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -200,14 +222,28 @@ public final class DexFingerprint {
 
     public static byte[] classBodySha1(String definingDesc, Map<String, String> methodHashes,
                                        boolean fuzzy) {
-        return sha1Bytes(classBodyCanonical(definingDesc, methodHashes, fuzzy));
+        return classBodySha1(definingDesc, methodHashes, Collections.emptyMap(), fuzzy);
+    }
+
+    public static byte[] classBodySha1(String definingDesc, Map<String, String> methodHashes,
+                                       Map<String, String> fieldHashes, boolean fuzzy) {
+        return sha1Bytes(classBodyCanonical(definingDesc, methodHashes, fieldHashes, fuzzy));
     }
 
     private static String classBodyCanonical(String definingDesc, Map<String, String> methodHashes,
                                              boolean fuzzy) {
-        List<String> entries = new ArrayList<>(methodHashes.size());
+        return classBodyCanonical(definingDesc, methodHashes, Collections.emptyMap(), fuzzy);
+    }
+
+    private static String classBodyCanonical(String definingDesc, Map<String, String> methodHashes,
+                                             Map<String, String> fieldHashes, boolean fuzzy) {
+        List<String> entries = new ArrayList<>(methodHashes.size() + fieldHashes.size());
         for (Map.Entry<String, String> entry : methodHashes.entrySet()) {
             entries.add(normalizedMethodKey(definingDesc, entry.getKey(), fuzzy)
+                    + '=' + entry.getValue());
+        }
+        for (Map.Entry<String, String> entry : fieldHashes.entrySet()) {
+            entries.add("F:" + normalizedFieldKey(definingDesc, entry.getKey(), fuzzy)
                     + '=' + entry.getValue());
         }
         Collections.sort(entries);
@@ -216,6 +252,367 @@ public final class DexFingerprint {
             sb.append(line).append('\n');
         }
         return sb.toString();
+    }
+
+    public static boolean isSyntheticField(Field field) {
+        if ((field.getAccessFlags() & 0x1000) != 0) {
+            return true;
+        }
+        String name = field.getName();
+        return name == null || name.startsWith("this$") || name.startsWith("$");
+    }
+
+    public static String fieldKey(Field field) {
+        return field.getName() + ":" + field.getType();
+    }
+
+    public static String normalizedFieldKey(String definingDesc, String rawFieldKey, boolean fuzzy) {
+        int colon = rawFieldKey.indexOf(':');
+        if (colon <= 0) {
+            return rawFieldKey;
+        }
+        String name = normalizeMemberName(definingDesc, rawFieldKey.substring(0, colon), fuzzy);
+        String type = normalizeTypeDesc(rawFieldKey.substring(colon + 1), fuzzy);
+        return name + ":" + type;
+    }
+
+    public static String canonicalEncodedValue(EncodedValue val, boolean fuzzy) {
+        if (val == null) {
+            return "";
+        }
+        if (val instanceof StringEncodedValue) {
+            return "S:" + ((StringEncodedValue) val).getValue();
+        }
+        if (val instanceof IntEncodedValue) {
+            int v = ((IntEncodedValue) val).getValue();
+            return isResourceId(v) ? "#RES" : "I:" + v;
+        }
+        if (val instanceof LongEncodedValue) {
+            return "J:" + ((LongEncodedValue) val).getValue();
+        }
+        if (val instanceof FloatEncodedValue) {
+            return "F:" + Float.floatToRawIntBits(((FloatEncodedValue) val).getValue());
+        }
+        if (val instanceof DoubleEncodedValue) {
+            return "D:" + Double.doubleToRawLongBits(((DoubleEncodedValue) val).getValue());
+        }
+        if (val instanceof BooleanEncodedValue) {
+            return "Z:" + ((BooleanEncodedValue) val).getValue();
+        }
+        if (val instanceof ByteEncodedValue) {
+            return "B:" + ((ByteEncodedValue) val).getValue();
+        }
+        if (val instanceof ShortEncodedValue) {
+            return "S8:" + ((ShortEncodedValue) val).getValue();
+        }
+        if (val instanceof CharEncodedValue) {
+            return "C:" + (int) ((CharEncodedValue) val).getValue();
+        }
+        if (val instanceof TypeEncodedValue) {
+            return "T:" + normalizeTypeDesc(((TypeEncodedValue) val).getValue(), fuzzy);
+        }
+        if (val instanceof EnumEncodedValue) {
+            return "E:" + canonicalReference(((EnumEncodedValue) val).getValue(), fuzzy);
+        }
+        if (val instanceof FieldEncodedValue) {
+            return "FD:" + canonicalReference(((FieldEncodedValue) val).getValue(), fuzzy);
+        }
+        if (val instanceof MethodEncodedValue) {
+            return "M:" + canonicalReference(((MethodEncodedValue) val).getValue(), fuzzy);
+        }
+        if (val instanceof NullEncodedValue) {
+            return "null";
+        }
+        if (val instanceof ArrayEncodedValue) {
+            List<? extends EncodedValue> elems = ((ArrayEncodedValue) val).getValue();
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < elems.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(canonicalEncodedValue(elems.get(i), fuzzy));
+            }
+            return sb.append(']').toString();
+        }
+        return "V" + val.getValueType() + ":" + val;
+    }
+
+    /**
+     * Tracks static field writes in {@code <clinit>} and instance field writes in
+     * {@code <init>} via lightweight forward register expression tracking, so both
+     * literal and object-reference field initializers (arrays, Lists, Sets, Maps,
+     * static blocks calling add/put, new-instance) are attributed to their field.
+     */
+    public static Map<String, List<String>> collectFieldInitTraces(ClassDef classDef, boolean fuzzy) {
+        Map<String, List<String>> traces = new HashMap<>();
+        String ownerDesc = classDef.getType();
+        for (Method method : classDef.getMethods()) {
+            String mname = method.getName();
+            boolean isClinit = "<clinit>".equals(mname);
+            boolean isInit = "<init>".equals(mname);
+            if (!isClinit && !isInit) {
+                continue;
+            }
+            MethodImplementation impl = method.getImplementation();
+            if (impl == null) {
+                continue;
+            }
+            traceFieldInitsInMethod(ownerDesc, impl, isClinit, fuzzy, traces);
+        }
+        return traces;
+    }
+
+    private static final int MAX_FIELD_TRACE_TOKENS = 4096;
+    private static final int MAX_REG_TOKENS = 256;
+
+    private static void traceFieldInitsInMethod(String ownerDesc, MethodImplementation impl,
+                                                boolean isClinit, boolean fuzzy,
+                                                Map<String, List<String>> traces) {
+        Map<Integer, ArrayPayload> arrayPayloads = new HashMap<>();
+        int addr = 0;
+        for (Instruction insn : impl.getInstructions()) {
+            if (insn instanceof ArrayPayload) {
+                arrayPayloads.put(addr, (ArrayPayload) insn);
+            }
+            addr += insn.getCodeUnits();
+        }
+
+        Map<Integer, List<String>> regTokens = new HashMap<>();
+        Map<Integer, String> regAlias = new HashMap<>();
+        String lastInvokeResult = null;
+        addr = 0;
+
+        for (Instruction insn : impl.getInstructions()) {
+            String op = normalizeOpcode(insn.getOpcode().name);
+            if (op.equals("nop")) {
+                addr += insn.getCodeUnits();
+                continue;
+            }
+
+            if (op.startsWith("const")) {
+                if (insn instanceof OneRegisterInstruction) {
+                    int reg = ((OneRegisterInstruction) insn).getRegisterA();
+                    String tok = simConstToken(op, insn, fuzzy);
+                    setRegToken(regTokens, reg, tok);
+                    regAlias.remove(reg);
+                }
+            } else if (op.equals("move-result") || op.equals("move-result-wide")
+                    || op.equals("move-result-object")) {
+                if (insn instanceof OneRegisterInstruction) {
+                    int reg = ((OneRegisterInstruction) insn).getRegisterA();
+                    if (lastInvokeResult != null) {
+                        setRegToken(regTokens, reg, lastInvokeResult);
+                    } else {
+                        regTokens.remove(reg);
+                    }
+                    regAlias.remove(reg);
+                }
+                lastInvokeResult = null;
+            } else if (op.startsWith("move")) {
+                if (insn instanceof TwoRegisterInstruction) {
+                    int dst = ((TwoRegisterInstruction) insn).getRegisterA();
+                    int src = ((TwoRegisterInstruction) insn).getRegisterB();
+                    List<String> srcList = regTokens.get(src);
+                    if (srcList != null) {
+                        regTokens.put(dst, new ArrayList<>(srcList));
+                    } else {
+                        regTokens.remove(dst);
+                    }
+                    String alias = regAlias.get(src);
+                    if (alias != null) {
+                        regAlias.put(dst, alias);
+                    } else {
+                        regAlias.remove(dst);
+                    }
+                }
+            } else if (op.equals("new-instance") || op.equals("new-array")) {
+                if (insn instanceof OneRegisterInstruction && insn instanceof ReferenceInstruction) {
+                    int reg = ((OneRegisterInstruction) insn).getRegisterA();
+                    String tok = op + " " + canonicalReference(
+                            ((ReferenceInstruction) insn).getReference(), fuzzy);
+                    setRegToken(regTokens, reg, tok);
+                    regAlias.remove(reg);
+                }
+            } else if (op.equals("fill-array-data")) {
+                if (insn instanceof OneRegisterInstruction && insn instanceof OffsetInstruction) {
+                    int reg = ((OneRegisterInstruction) insn).getRegisterA();
+                    ArrayPayload payload = arrayPayloads.get(
+                            addr + ((OffsetInstruction) insn).getCodeOffset());
+                    if (payload != null) {
+                        String tok = "fill=" + payload.getArrayElements();
+                        appendRegToken(regTokens, reg, tok);
+                        String alias = regAlias.get(reg);
+                        if (alias != null) {
+                            appendFieldToken(traces, alias, tok);
+                        }
+                    }
+                }
+            } else if (op.startsWith("aput")) {
+                if (insn instanceof ThreeRegisterInstruction) {
+                    ThreeRegisterInstruction tri = (ThreeRegisterInstruction) insn;
+                    String tok = op + "[" + summarizeReg(regTokens, tri.getRegisterC()) + "]="
+                            + summarizeReg(regTokens, tri.getRegisterA());
+                    int arrReg = tri.getRegisterB();
+                    appendRegToken(regTokens, arrReg, tok);
+                    String alias = regAlias.get(arrReg);
+                    if (alias != null) {
+                        appendFieldToken(traces, alias, tok);
+                    }
+                }
+            } else if (op.startsWith("sget") || op.startsWith("iget")) {
+                if (insn instanceof OneRegisterInstruction && insn instanceof ReferenceInstruction) {
+                    int reg = ((OneRegisterInstruction) insn).getRegisterA();
+                    Reference ref = ((ReferenceInstruction) insn).getReference();
+                    setRegToken(regTokens, reg, op + " " + canonicalReference(ref, fuzzy));
+                    if (ref instanceof FieldReference) {
+                        FieldReference fr = (FieldReference) ref;
+                        if (ownerDesc.equals(fr.getDefiningClass())) {
+                            regAlias.put(reg, fr.getName() + ":" + fr.getType());
+                        } else {
+                            regAlias.remove(reg);
+                        }
+                    } else {
+                        regAlias.remove(reg);
+                    }
+                }
+            } else if ((isClinit && op.startsWith("sput")) || (!isClinit && op.startsWith("iput"))) {
+                if (insn instanceof OneRegisterInstruction && insn instanceof ReferenceInstruction) {
+                    Reference ref = ((ReferenceInstruction) insn).getReference();
+                    if (ref instanceof FieldReference) {
+                        FieldReference fr = (FieldReference) ref;
+                        if (ownerDesc.equals(fr.getDefiningClass())) {
+                            int valReg = ((OneRegisterInstruction) insn).getRegisterA();
+                            String fKey = fr.getName() + ":" + fr.getType();
+                            List<String> expr = regTokens.get(valReg);
+                            if (expr != null && !expr.isEmpty()) {
+                                for (String t : expr) {
+                                    appendFieldToken(traces, fKey, t);
+                                }
+                            } else {
+                                appendFieldToken(traces, fKey, op + " <arg>");
+                            }
+                            regAlias.put(valReg, fKey);
+                        }
+                    }
+                }
+            } else if (op.startsWith("invoke-") && insn instanceof ReferenceInstruction) {
+                int[] regs = extractInvokeRegs(insn);
+                String mref = canonicalReference(((ReferenceInstruction) insn).getReference(), fuzzy);
+                boolean isStatic = op.equals("invoke-static");
+                StringBuilder call = new StringBuilder(mref).append('(');
+                int argStart = isStatic ? 0 : 1;
+                for (int i = argStart; i < regs.length; i++) {
+                    if (i > argStart) call.append(',');
+                    call.append(summarizeReg(regTokens, regs[i]));
+                }
+                call.append(')');
+                String callStr = call.toString();
+                lastInvokeResult = callStr;
+                if (!isStatic && regs.length > 0) {
+                    int recv = regs[0];
+                    appendRegToken(regTokens, recv, callStr);
+                    String alias = regAlias.get(recv);
+                    if (alias != null) {
+                        appendFieldToken(traces, alias, callStr);
+                    }
+                }
+            } else if (op.equals("filled-new-array")) {
+                int[] regs = extractInvokeRegs(insn);
+                StringBuilder arr = new StringBuilder("filled-array(");
+                for (int i = 0; i < regs.length; i++) {
+                    if (i > 0) arr.append(',');
+                    arr.append(summarizeReg(regTokens, regs[i]));
+                }
+                arr.append(')');
+                lastInvokeResult = arr.toString();
+            }
+
+            addr += insn.getCodeUnits();
+        }
+    }
+
+    private static String simConstToken(String op, Instruction insn, boolean fuzzy) {
+        if (insn instanceof ReferenceInstruction) {
+            return op + " " + canonicalReference(((ReferenceInstruction) insn).getReference(), fuzzy);
+        }
+        if (insn instanceof NarrowLiteralInstruction) {
+            int lit = ((NarrowLiteralInstruction) insn).getNarrowLiteral();
+            return isResourceId(lit) ? op + " #RES" : op + " #" + lit;
+        }
+        if (insn instanceof WideLiteralInstruction) {
+            return op + " #" + ((WideLiteralInstruction) insn).getWideLiteral();
+        }
+        return op;
+    }
+
+    private static void setRegToken(Map<Integer, List<String>> regTokens, int reg, String tok) {
+        List<String> list = new ArrayList<>(4);
+        list.add(tok);
+        regTokens.put(reg, list);
+    }
+
+    private static void appendRegToken(Map<Integer, List<String>> regTokens, int reg, String tok) {
+        List<String> list = regTokens.computeIfAbsent(reg, k -> new ArrayList<>(4));
+        if (list.size() < MAX_REG_TOKENS) {
+            list.add(tok);
+        }
+    }
+
+    private static void appendFieldToken(Map<String, List<String>> traces, String fKey, String tok) {
+        List<String> list = traces.computeIfAbsent(fKey, k -> new ArrayList<>(8));
+        if (list.size() < MAX_FIELD_TRACE_TOKENS) {
+            list.add(tok);
+        }
+    }
+
+    private static String summarizeReg(Map<Integer, List<String>> regTokens, int reg) {
+        List<String> list = regTokens.get(reg);
+        if (list == null || list.isEmpty()) {
+            return "?";
+        }
+        if (list.size() == 1) {
+            return list.get(0);
+        }
+        String joined = String.join(";", list);
+        return joined.length() <= 256 ? joined : "H:" + toHex(sha1Bytes(joined));
+    }
+
+    private static int[] extractInvokeRegs(Instruction insn) {
+        if (insn instanceof FiveRegisterInstruction) {
+            FiveRegisterInstruction fri = (FiveRegisterInstruction) insn;
+            int count = fri.getRegisterCount();
+            int[] regs = new int[count];
+            if (count > 0) regs[0] = fri.getRegisterC();
+            if (count > 1) regs[1] = fri.getRegisterD();
+            if (count > 2) regs[2] = fri.getRegisterE();
+            if (count > 3) regs[3] = fri.getRegisterF();
+            if (count > 4) regs[4] = fri.getRegisterG();
+            return regs;
+        }
+        if (insn instanceof RegisterRangeInstruction) {
+            RegisterRangeInstruction rri = (RegisterRangeInstruction) insn;
+            int count = rri.getRegisterCount();
+            int start = rri.getStartRegister();
+            int[] regs = new int[count];
+            for (int i = 0; i < count; i++) {
+                regs[i] = start + i;
+            }
+            return regs;
+        }
+        return new int[0];
+    }
+
+    public static byte[] fieldValueSha1(Field field, List<String> initTrace, boolean fuzzy) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(normalizeTypeDesc(field.getType(), fuzzy))
+                .append('|').append(field.getAccessFlags() & ~0x1000)
+                .append('|').append(canonicalEncodedValue(field.getInitialValue(), fuzzy));
+        if (initTrace != null && !initTrace.isEmpty()) {
+            sb.append('|');
+            for (int i = 0; i < initTrace.size(); i++) {
+                if (i > 0) sb.append(';');
+                sb.append(initTrace.get(i));
+            }
+        }
+        return sha1Bytes(sb.toString());
     }
 
     public static String methodBodyHash(Method method) {

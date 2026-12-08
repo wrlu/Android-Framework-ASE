@@ -1618,6 +1618,10 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                         cinfo = diff_db.get_class_info(sim_pair[1]['desc'], target['package'])
                         if cinfo is not None:
                             changed_entry['similarity'] = cinfo['similarity']
+                            fdiff = diff_db.get_changed_fields(cinfo['id'])
+                            for fk in ('added', 'removed', 'changed'):
+                                if fdiff[fk]:
+                                    changed_entry[f'fields_{fk}'] = fdiff[fk]
                     comp_section['changed'].append(changed_entry)
             elif in_b:
                 if b is None:
@@ -1707,6 +1711,10 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                         cinfo = diff_db.get_class_info(sim_pair[1]['desc'])
                         if cinfo is not None:
                             changed_entry['similarity'] = cinfo['similarity']
+                            fdiff = diff_db.get_changed_fields(cinfo['id'])
+                            for fk in ('added', 'removed', 'changed'):
+                                if fdiff[fk]:
+                                    changed_entry[f'fields_{fk}'] = fdiff[fk]
                     binder_section['changed'].append(changed_entry)
             elif b is not None:
                 binder_section['resolved'] += 1
@@ -1797,6 +1805,9 @@ def class_status(lookup_key, maps):
             'super': item.get('super'),
             'similarity': item.get('similarity'),
             'changed_methods': item.get('changed_methods') or [],
+            'fields_added': item.get('fields_added') or [],
+            'fields_removed': item.get('fields_removed') or [],
+            'fields_changed': item.get('fields_changed') or [],
             'baseline': item.get('baseline'),
             'candidate': item.get('candidate'),
         }
@@ -1959,6 +1970,9 @@ def merge_components(old, bytecode, baseline, candidate):
             comp_obj = {'name': component['name']}
             if class_info.get('similarity') is not None:
                 comp_obj['similarity'] = class_info['similarity']
+            for fkey in ('fields_added', 'fields_removed', 'fields_changed'):
+                if class_info.get(fkey):
+                    comp_obj[fkey] = class_info[fkey]
             if class_info.get('entrypoint_changed'):
                 ep_methods = class_info.get('changed_methods')
                 if isinstance(ep_methods, dict) and ep_methods:
@@ -2252,20 +2266,26 @@ def merge_services(old, bytecode, baseline, candidate):
     def impl_info(impl):
         info = class_status(impl, maps)
         if not info:
-            return 'unchanged', None, None, None, []
+            return 'unchanged', None, None, None, [], {}
         status = info.get('status') or 'unchanged'
+        fields = {
+            fkey: info[fkey]
+            for fkey in ('fields_added', 'fields_removed', 'fields_changed')
+            if info.get(fkey)
+        }
         return (
             'body_changed' if status == 'changed' else status,
             info.get('enclosing'),
             info.get('super'),
             info.get('similarity'),
             info.get('changed_methods') or [],
+            fields,
         )
 
     def matched_changed_methods(service, kind, descriptor, impl):
         if kind != 'java' or not impl:
             return []
-        status, _enclosing, _super, _similarity, dex_methods = impl_info(impl)
+        status, _enclosing, _super, _similarity, dex_methods, _fields = impl_info(impl)
         if status != 'body_changed' or not dex_methods:
             return []
         dex_norm = {}
@@ -2323,7 +2343,7 @@ def merge_services(old, bytecode, baseline, candidate):
               changed=None, so_changed=None):
         item = {'name': service, 'type': kind, 'descriptor': descriptor}
         if impl:
-            status, enclosing, super_cls, similarity, _dex_methods = impl_info(impl)
+            status, enclosing, super_cls, similarity, _dex_methods, impl_fields = impl_info(impl)
             impl_obj = {'name': impl}
             if old and old != impl:
                 impl_obj['old'] = old
@@ -2334,6 +2354,8 @@ def merge_services(old, bytecode, baseline, candidate):
                 impl_obj['super'] = super_cls
             if status == 'body_changed' and similarity is not None:
                 impl_obj['similarity'] = similarity
+            if status == 'body_changed' and impl_fields:
+                impl_obj.update(impl_fields)
             item['impl'] = impl_obj
         if added:
             item['methods_added'] = added
@@ -2628,7 +2650,8 @@ def main(argv=None):
               f'(packages={dex_diff_summary["packages"]}, '
               f'changed={dex_diff_summary["changed_packages"]}, '
               f'classes={dex_diff_summary["classes_written"]}, '
-              f'methods={dex_diff_summary["methods_written"]})')
+              f'methods={dex_diff_summary["methods_written"]}, '
+              f'fields={dex_diff_summary["fields_written"]})')
         print(f'  wrote: {output}')
 
     return 0

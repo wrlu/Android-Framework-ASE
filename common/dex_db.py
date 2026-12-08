@@ -140,6 +140,9 @@ class DexIndexDB(_BaseReadOnlyDB):
         self._has_simhash = any(
             row[1] == 'simhash' for row in self.conn.execute("PRAGMA table_info('methods')")
         )
+        self._has_fields = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
+        ).fetchone())
 
     def _row_to_class(self, row):
         ifaces_raw = row['interfaces'] or ''
@@ -384,6 +387,68 @@ class DexIndexDB(_BaseReadOnlyDB):
                     bucket.append(self._row_to_method(row))
         return result
 
+    # ---- Fields ----
+
+    def _row_to_field(self, row):
+        return {
+            'id': row['id'],
+            'class_id': row['class_id'],
+            'name': row['name'],
+            'type_desc': row['type_desc'],
+            'type_name': dex_desc_to_java(row['type_desc']),
+            'access_flags': row['access_flags'],
+            'is_static': bool(row['access_flags'] & 0x8),
+            'value_hash': _blob_to_hex(row['value_hash']),
+        }
+
+    def get_fields(self, class_id_or_name, package=None, name=None, limit=None):
+        """Return fields for a class (requires dex_index.db schema v3+)."""
+        if not self._has_fields:
+            return []
+        cid = self._resolve_class_id(class_id_or_name, package=package)
+        if cid is None:
+            return []
+        if name is not None:
+            rows = self.conn.execute(
+                'SELECT id, class_id, name, type_desc, access_flags, value_hash '
+                f'FROM fields WHERE class_id = ? AND name = ? ORDER BY id{_limit_sql(limit)}',
+                (cid, name),
+            )
+        else:
+            rows = self.conn.execute(
+                'SELECT id, class_id, name, type_desc, access_flags, value_hash '
+                f'FROM fields WHERE class_id = ? ORDER BY id{_limit_sql(limit)}',
+                (cid,),
+            )
+        return [self._row_to_field(row) for row in rows]
+
+    def get_fields_batch(self, class_ids, name=None, limit_per_class=None):
+        """Batch fetch fields for many class_ids -> {class_id: [field_dict, ...]}."""
+        ids = list(dict.fromkeys(int(cid) for cid in class_ids))
+        result = {cid: [] for cid in ids}
+        if not ids or not self._has_fields:
+            return result
+        for chunk in _chunks(ids):
+            placeholders = ','.join('?' * len(chunk))
+            if name is not None:
+                rows = self.conn.execute(
+                    'SELECT id, class_id, name, type_desc, access_flags, value_hash '
+                    f'FROM fields WHERE class_id IN ({placeholders}) AND name = ? '
+                    'ORDER BY class_id, id',
+                    chunk + [name],
+                )
+            else:
+                rows = self.conn.execute(
+                    'SELECT id, class_id, name, type_desc, access_flags, value_hash '
+                    f'FROM fields WHERE class_id IN ({placeholders}) ORDER BY class_id, id',
+                    chunk,
+                )
+            for row in rows:
+                bucket = result[row['class_id']]
+                if limit_per_class is None or len(bucket) < limit_per_class:
+                    bucket.append(self._row_to_field(row))
+        return result
+
     # ---- Strings (inverted index) ----
 
     def find_classes_by_string(self, text, limit=None):
@@ -484,8 +549,12 @@ class DexDiffDB(_BaseReadOnlyDB):
 
     def __init__(self, path_or_workspace):
         super().__init__(_resolve_db_path(path_or_workspace, 'dex_diff.db'))
+        self._has_fields = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
+        ).fetchone())
 
     def _row_to_class(self, row):
+        keys = set(row.keys())
         return {
             'id': row['id'],
             'package_id': row['package_id'],
@@ -499,6 +568,7 @@ class DexDiffDB(_BaseReadOnlyDB):
             'status': row['status'],
             'similarity': row['similarity'],
             'method_sim': row['method_sim'],
+            'field_sim': row['field_sim'] if 'field_sim' in keys else None,
             'string_sim': row['string_sim'],
             'edge_sim': row['edge_sim'],
             'is_obfuscated': bool(row['is_obfuscated']),
@@ -508,6 +578,10 @@ class DexDiffDB(_BaseReadOnlyDB):
             'methods_changed': row['methods_changed'],
             'methods_added': row['methods_added'],
             'methods_removed': row['methods_removed'],
+            'fields_total': row['fields_total'] if 'fields_total' in keys else 0,
+            'fields_changed': row['fields_changed'] if 'fields_changed' in keys else 0,
+            'fields_added': row['fields_added'] if 'fields_added' in keys else 0,
+            'fields_removed': row['fields_removed'] if 'fields_removed' in keys else 0,
         }
 
     def _row_to_method(self, row):
@@ -807,10 +881,93 @@ class DexDiffDB(_BaseReadOnlyDB):
                     bucket.append(self._row_to_method(row))
         return result
 
-    def get_class_with_methods(self, class_name, package=None, method_limit=None):
-        """Return class dict with an embedded 'methods' list of changed/added/removed methods."""
+    # ---- Level 3b: Fields ----
+
+    _FIELD_SELECT = (
+        'SELECT f.*, c.desc AS class_desc, p.name AS package_name '
+        'FROM fields f '
+        'JOIN classes c ON f.class_id = c.id '
+        'JOIN packages p ON c.package_id = p.id'
+    )
+
+    def _row_to_field(self, row):
+        return {
+            'id': row['id'],
+            'class_id': row['class_id'],
+            'package': row['package_name'],
+            'class_desc': row['class_desc'],
+            'class_name': dex_desc_to_java(row['class_desc']),
+            'name': row['name'],
+            'type_desc': row['type_desc'],
+            'type_name': dex_desc_to_java(row['type_desc']),
+            'access_flags': row['access_flags'],
+            'status': row['status'],
+            'is_static': bool(row['is_static']),
+        }
+
+    def list_fields(self, class_id_or_name=None, package=None, status=None,
+                    name=None, only_static=False, limit=None):
+        """List changed/added/removed fields (requires dex_diff.db schema v2+)."""
+        if not self._has_fields:
+            return []
+        clauses = []
+        params = []
+        if class_id_or_name is not None:
+            if isinstance(class_id_or_name, int):
+                clauses.append('f.class_id = ?')
+                params.append(class_id_or_name)
+            else:
+                clauses.append('c.desc = ?')
+                params.append(to_dex_desc(class_id_or_name))
+        if package is not None:
+            clauses.append('p.name = ?')
+            params.append(package)
+        if status is not None:
+            clauses.append('f.status = ?')
+            params.append(status)
+        if name is not None:
+            clauses.append('f.name = ?')
+            params.append(name)
+        if only_static:
+            clauses.append('f.is_static = 1')
+        where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
+        rows = self.conn.execute(
+            f'{self._FIELD_SELECT} {where} ORDER BY p.name, c.desc, f.name{_limit_sql(limit)}',
+            params,
+        )
+        return [self._row_to_field(row) for row in rows]
+
+    def get_fields_batch(self, class_ids, status=None, only_static=False, limit_per_class=None):
+        """Batch fetch changed/added/removed fields for many class_ids -> {class_id: [field_dict, ...]}."""
+        ids = list(dict.fromkeys(int(cid) for cid in class_ids))
+        result = {cid: [] for cid in ids}
+        if not ids or not self._has_fields:
+            return result
+        for chunk in _chunks(ids):
+            placeholders = ','.join('?' * len(chunk))
+            clauses = [f'f.class_id IN ({placeholders})']
+            params = list(chunk)
+            if status is not None:
+                clauses.append('f.status = ?')
+                params.append(status)
+            if only_static:
+                clauses.append('f.is_static = 1')
+            rows = self.conn.execute(
+                f'{self._FIELD_SELECT} WHERE {" AND ".join(clauses)} '
+                'ORDER BY f.class_id, f.name',
+                params,
+            )
+            for row in rows:
+                bucket = result[row['class_id']]
+                if limit_per_class is None or len(bucket) < limit_per_class:
+                    bucket.append(self._row_to_field(row))
+        return result
+
+    def get_class_with_methods(self, class_name, package=None, method_limit=None, field_limit=None):
+        """Return class dict with embedded 'methods' and 'fields' lists of changed/added/removed members."""
         cls = self.get_class(class_name, package=package)
         if cls is None:
             return None
         cls['methods'] = self.list_methods(class_id_or_name=cls['id'], limit=method_limit)
+        cls['fields'] = self.list_fields(class_id_or_name=cls['id'], limit=field_limit)
         return cls

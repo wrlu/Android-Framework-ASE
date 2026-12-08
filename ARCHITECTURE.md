@@ -128,7 +128,7 @@ flowchart TD
      - 归并 DEX 编码宽度变体（`/range`、`/2addr`、`/lit8`、`/lit16`、`const-string/jumbo`、`goto/*`、`const/*`、`const-wide/*`）；
      - 归一化编译器/R8 合成符号（`$$ExternalSynthetic*`、`lambda$...$N`、`access$N`、`$r8$*`、`-$$Nest$*`）及非标准库的 R8 短混淆类名/方法名/字段名（仅豁免 `java/`、`javax/`、`kotlin/`、`dalvik/` 等标准库）；
      - 将 Android `0x01`/`0x7f` 资源 ID 常量归一化为 `#RES`。
-   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`（`schema_version=2`）、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`）、`methods`（`exact_body_hash`、`insn_count`、`simhash` 16B 128-bit 归一化指令 SimHash）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）及 `call_edges`，直接供 `diff_analyzer` 秒级离线查询。
+   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`（`schema_version=3`）、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`、`field_count`）、`methods`（`exact_body_hash`、`insn_count`、`simhash` 16B 128-bit 归一化指令 SimHash）、`fields`（`name`、`type_desc`、`access_flags`、`value_hash` 覆盖字面量与 `<clinit>`/`<init>` 对象引用初始化）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）及 `call_edges`，直接供 `diff_analyzer` 秒级离线查询。
 
 ### 4.4 Native 静态分析：`native_analyzer`
 零第三方 Python 依赖，扫描各分区与 `apex/`（去重软链接）的 ELF 二进制：
@@ -145,7 +145,7 @@ flowchart TD
 - **Fail-Closed 与 `dex_index.db` 强校验**：双侧 `dex_index.db` 为强依赖，缺失或为空时报错退出（exit 2）且**不可被 `--ignore-missing` 跳过**；对旧库缺失 `idx_strings_class` 的情况通过 `PRAGMA index_list` 自动检测并走单次扫描预取（`prefetch_strings()`）。其他产物缺失默认报错，仅显式 `--ignore-missing` 时标记 `unavailable`。
 - **APK SHA256 运行期剪枝与跨包隔离**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；组件类比对与回填严格按 `(package, className)` 隔离并统一支持 `activity-alias → targetActivity`，避免跨包同名三方/AndroidX 组件类串扰。
 - **类级/包级 DEX 相似度与两层 APK 资源相似度**：
-  - **方法级与类级相似度（公式 B）**：方法级基于 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash）按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（旧版 v1 库自动退化为 `0/1`），输出于组件 `entrypoint_changed[].methods_changed` 与 `binder.changed[].methods_changed` 对象数组并直接参与类级加权；类级综合 `0.70 × 方法指令数加权相似度 + 0.15 × 字符串 Jaccard + 0.15 × 调用边 Jaccard`（按非空维度重归一），输出于组件 `entrypoint_changed`/`changed` 对象与 `binder.changed[].impl.similarity`；
+  - **方法级与类级相似度**：方法级基于 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash）按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（旧版 v1 库自动退化为 `0/1`），输出于组件 `entrypoint_changed[].methods_changed` 与 `binder.changed[].methods_changed` 对象数组并直接参与类级加权；类级综合 `0.60 × 方法指令数加权相似度 + 0.15 × 字段匹配率 + 0.125 × 字符串 Jaccard + 0.125 × 调用边 Jaccard`（按非空维度重归一，字段覆盖增删、字面量与 `<clinit>`/`<init>` 对象引用赋值变化），输出于组件 `entrypoint_changed`/`changed` 对象、`binder.changed[].impl.similarity` 及 `dex_diff.db` 的 `classes` / `fields` 表；
   - **整包 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；
   - **整包两层资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：第一层扫描 ZIP Central Directory（零解压）做 CRC 精确匹配与 `(ext, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，纯 Python 解析 `resources.arsc`（含 split APK 合并、`FLAG_SPARSE`/`FLAG_OFFSET16`/`FLAG_COMPACT` 与 `typeIdOffset`）、AXML（归一化 `0x01`/`0x7f` 资源 ID）及文本 `assets/**`，综合 `0.40 × arsc + 0.60 × files`；
   - **舍入规则**：保留 3 位小数，真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）。

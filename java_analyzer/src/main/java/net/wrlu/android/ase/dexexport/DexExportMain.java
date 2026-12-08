@@ -50,7 +50,7 @@ import java.util.stream.Stream;
  */
 public final class DexExportMain {
     private static final Logger logger = LoggerFactory.getLogger(DexExportMain.class);
-    private static final int SCHEMA_VERSION = 2;
+    private static final int SCHEMA_VERSION = 3;
     private static final int BATCH_LIMIT = 4000;
     private static final int MIN_INDEXED_STRING_LEN = 6;
 
@@ -86,6 +86,7 @@ public final class DexExportMain {
         long nextContainerId = 1;
         long nextClassId = 1;
         long nextMethodId = 1;
+        long nextFieldId = 1;
         long nextSymbolId = 1;
         long totalStrings = 0;
         long totalEdges = 0;
@@ -115,6 +116,9 @@ public final class DexExportMain {
             String insertMethodSql =
                     "INSERT INTO methods(id, class_id, name, proto, access_flags, insn_count, "
                             + "exact_body_hash, simhash) VALUES(?,?,?,?,?,?,?,?)";
+            String insertFieldSql =
+                    "INSERT INTO fields(id, class_id, name, type_desc, access_flags, value_hash) "
+                            + "VALUES(?,?,?,?,?,?)";
             String insertStringSql =
                     "INSERT INTO class_strings(class_id, str_hash, str_len) VALUES(?,?,?)";
             String insertEdgeSql =
@@ -124,12 +128,14 @@ public final class DexExportMain {
                  PreparedStatement psSymbol = conn.prepareStatement(insertSymbolSql);
                  PreparedStatement psClass = conn.prepareStatement(insertClassSql);
                  PreparedStatement psMethod = conn.prepareStatement(insertMethodSql);
+                 PreparedStatement psField = conn.prepareStatement(insertFieldSql);
                  PreparedStatement psString = conn.prepareStatement(insertStringSql);
                  PreparedStatement psEdge = conn.prepareStatement(insertEdgeSql)) {
 
                 int symbolBatch = 0;
                 int classBatch = 0;
                 int methodBatch = 0;
+                int fieldBatch = 0;
                 int stringBatch = 0;
                 int edgeBatch = 0;
 
@@ -171,10 +177,31 @@ public final class DexExportMain {
                                 Collections.sort(ifaces);
                                 String ifaceStr = ifaces.isEmpty() ? "" : String.join(",", ifaces);
 
-                                int fieldCount = 0;
-                                for (Field ignored : classDef.getFields()) {
-                                    fieldCount++;
+                                Map<String, List<String>> exactFieldTraces =
+                                        DexFingerprint.collectFieldInitTraces(classDef, false);
+                                Map<String, List<String>> fuzzyFieldTraces =
+                                        DexFingerprint.collectFieldInitTraces(classDef, true);
+                                Map<String, String> exactFieldHashes = new HashMap<>();
+                                Map<String, String> fuzzyFieldHashes = new HashMap<>();
+                                List<FieldRow> fieldRows = new ArrayList<>();
+                                for (Field field : classDef.getFields()) {
+                                    if (DexFingerprint.isSyntheticField(field)) {
+                                        continue;
+                                    }
+                                    String fKey = DexFingerprint.fieldKey(field);
+                                    byte[] exactValSha1 = DexFingerprint.fieldValueSha1(
+                                            field, exactFieldTraces.get(fKey), false);
+                                    byte[] fuzzyValSha1 = DexFingerprint.fieldValueSha1(
+                                            field, fuzzyFieldTraces.get(fKey), true);
+                                    exactFieldHashes.put(fKey, DexFingerprint.toHex(exactValSha1));
+                                    fuzzyFieldHashes.put(fKey, DexFingerprint.toHex(fuzzyValSha1));
+                                    fieldRows.add(new FieldRow(
+                                            field.getName(),
+                                            field.getType(),
+                                            field.getAccessFlags(),
+                                            exactValSha1));
                                 }
+                                int fieldCount = fieldRows.size();
 
                                 Map<String, String> exactHashes = new HashMap<>();
                                 Map<String, String> fuzzyHashes = new HashMap<>();
@@ -224,8 +251,10 @@ public final class DexExportMain {
                                             simhash));
                                 }
 
-                                byte[] exactClassHash = DexFingerprint.classBodySha1(desc, exactHashes, false);
-                                byte[] fuzzyClassHash = DexFingerprint.classBodySha1(desc, fuzzyHashes, true);
+                                byte[] exactClassHash = DexFingerprint.classBodySha1(
+                                        desc, exactHashes, exactFieldHashes, false);
+                                byte[] fuzzyClassHash = DexFingerprint.classBodySha1(
+                                        desc, fuzzyHashes, fuzzyFieldHashes, true);
                                 byte[] stringHash = allStrings.isEmpty()
                                         ? null
                                         : DexFingerprint.sha1Bytes(String.join("\0", allStrings));
@@ -262,6 +291,20 @@ public final class DexExportMain {
                                     if (++methodBatch >= BATCH_LIMIT) {
                                         psMethod.executeBatch();
                                         methodBatch = 0;
+                                    }
+                                }
+
+                                for (FieldRow frow : fieldRows) {
+                                    psField.setLong(1, nextFieldId++);
+                                    psField.setLong(2, classId);
+                                    psField.setString(3, frow.name);
+                                    psField.setString(4, frow.typeDesc);
+                                    psField.setInt(5, frow.accessFlags);
+                                    psField.setBytes(6, frow.valueHash);
+                                    psField.addBatch();
+                                    if (++fieldBatch >= BATCH_LIMIT) {
+                                        psField.executeBatch();
+                                        fieldBatch = 0;
                                     }
                                 }
 
@@ -329,6 +372,10 @@ public final class DexExportMain {
                     if (methodBatch > 0) {
                         psMethod.executeBatch();
                         methodBatch = 0;
+                    }
+                    if (fieldBatch > 0) {
+                        psField.executeBatch();
+                        fieldBatch = 0;
                     }
                     if (stringBatch > 0) {
                         psString.executeBatch();
@@ -412,6 +459,13 @@ public final class DexExportMain {
                     + "insn_count INTEGER NOT NULL, "
                     + "exact_body_hash BLOB NOT NULL, "
                     + "simhash BLOB)");
+            st.execute("CREATE TABLE fields ("
+                    + "id INTEGER PRIMARY KEY, "
+                    + "class_id INTEGER NOT NULL, "
+                    + "name TEXT NOT NULL, "
+                    + "type_desc TEXT NOT NULL, "
+                    + "access_flags INTEGER NOT NULL, "
+                    + "value_hash BLOB NOT NULL)");
             st.execute("CREATE TABLE class_strings ("
                     + "class_id INTEGER NOT NULL, "
                     + "str_hash BLOB NOT NULL, "
@@ -429,6 +483,7 @@ public final class DexExportMain {
             st.execute("CREATE INDEX idx_classes_fuzzy ON classes(fuzzy_hash)");
             st.execute("CREATE INDEX idx_classes_container ON classes(container_id)");
             st.execute("CREATE INDEX idx_methods_class ON methods(class_id)");
+            st.execute("CREATE INDEX idx_fields_class ON fields(class_id)");
             st.execute("CREATE INDEX idx_strings_class ON class_strings(class_id)");
             st.execute("CREATE INDEX idx_strings_hash ON class_strings(str_hash)");
             st.execute("CREATE INDEX idx_edges_caller ON call_edges(caller_class_id)");
@@ -614,6 +669,20 @@ public final class DexExportMain {
             this.insnCount = insnCount;
             this.exactBodyHash = exactBodyHash;
             this.simhash = simhash;
+        }
+    }
+
+    private static final class FieldRow {
+        final String name;
+        final String typeDesc;
+        final int accessFlags;
+        final byte[] valueHash;
+
+        FieldRow(String name, String typeDesc, int accessFlags, byte[] valueHash) {
+            this.name = name;
+            this.typeDesc = typeDesc;
+            this.accessFlags = accessFlags;
+            this.valueHash = valueHash;
         }
     }
 }
