@@ -22,7 +22,6 @@ import argparse
 import csv
 import hashlib
 import json
-import math
 import os
 import re
 import sqlite3
@@ -32,11 +31,12 @@ from datetime import datetime
 from pathlib import Path
 
 try:
-    from . import resource_similarity
+    from . import dex_diff_db, resource_similarity
 except ImportError:
     _SELF_DIR = str(Path(__file__).resolve().parent)
     if _SELF_DIR not in sys.path:
         sys.path.insert(0, _SELF_DIR)
+    import dex_diff_db
     import resource_similarity
 
 SKIP_NAMES = {'.DS_Store'}
@@ -1196,36 +1196,7 @@ class DexDbIndex:
         self._jar_classes = None
         self._desc_cache = {}
         self._methods_cache = {}
-        self._strings_cache = {}
         self._callees_cache = {}
-        self._has_strings_class_idx = False
-        for row in self.conn.execute("PRAGMA index_list('class_strings')"):
-            idx_name = row[1].replace('"', '""')
-            cols = list(self.conn.execute(f'PRAGMA index_info("{idx_name}")'))
-            if cols and cols[0][2] == 'class_id':
-                self._has_strings_class_idx = True
-                break
-        self._has_method_simhash = any(
-            row[1] == 'simhash'
-            for row in self.conn.execute("PRAGMA table_info('methods')")
-        )
-
-    def prefetch_strings(self, class_ids):
-        """Batch-load class_strings for many class_ids in a single table scan
-        when idx_strings_class is absent (older dex_index.db files).
-        """
-        needed = {cid for cid in class_ids if cid not in self._strings_cache}
-        if not needed:
-            return
-        if self._has_strings_class_idx:
-            for cid in needed:
-                self.get_strings(cid)
-            return
-        for cid in needed:
-            self._strings_cache[cid] = set()
-        for cid, str_hash in self.conn.execute('SELECT class_id, str_hash FROM class_strings'):
-            if cid in needed:
-                self._strings_cache[cid].add(str_hash)
 
     def close(self):
         try:
@@ -1347,37 +1318,17 @@ class DexDbIndex:
         self._desc_cache[cache_key] = hit
         return hit
 
-    def get_methods_weighted(self, class_id):
+    def get_methods(self, class_id):
         cached = self._methods_cache.get(class_id)
         if cached is not None:
             return cached
         mapping = {}
-        if self._has_method_simhash:
-            for name, proto, exact_body_hash, insn_count, simhash in self.conn.execute(
-                    'SELECT name, proto, exact_body_hash, insn_count, simhash '
-                    'FROM methods WHERE class_id = ?', (class_id,)):
-                mapping[f'{name}{proto}'] = (exact_body_hash, max(1, insn_count or 0), simhash)
-        else:
-            for name, proto, exact_body_hash, insn_count in self.conn.execute(
-                    'SELECT name, proto, exact_body_hash, insn_count '
-                    'FROM methods WHERE class_id = ?', (class_id,)):
-                mapping[f'{name}{proto}'] = (exact_body_hash, max(1, insn_count or 0), None)
+        for name, proto, exact_body_hash in self.conn.execute(
+                'SELECT name, proto, exact_body_hash '
+                'FROM methods WHERE class_id = ?', (class_id,)):
+            mapping[f'{name}{proto}'] = exact_body_hash
         self._methods_cache[class_id] = mapping
         return mapping
-
-    def get_methods(self, class_id):
-        return {k: v[0] for k, v in self.get_methods_weighted(class_id).items()}
-
-    def get_strings(self, class_id):
-        cached = self._strings_cache.get(class_id)
-        if cached is not None:
-            return cached
-        strings = {
-            row[0] for row in self.conn.execute(
-                'SELECT str_hash FROM class_strings WHERE class_id = ?', (class_id,))
-        }
-        self._strings_cache[class_id] = strings
-        return strings
 
     def get_callees(self, class_id):
         cached = self._callees_cache.get(class_id)
@@ -1392,136 +1343,6 @@ class DexDbIndex:
         self._callees_cache[class_id] = callees
         return callees
 
-    def get_package_classes(self, package_name):
-        cids = self.all_package_container_ids.get(package_name) or ()
-        if not cids:
-            return {}
-        mapping = {}
-        for cid in cids:
-            for desc, exact_hash, fuzzy_hash, method_count in self.conn.execute(
-                    'SELECT desc, exact_hash, fuzzy_hash, method_count '
-                    'FROM classes WHERE container_id = ?', (cid,)):
-                if desc not in mapping:
-                    mapping[desc] = (exact_hash, fuzzy_hash, max(1, method_count or 0))
-        return mapping
-
-
-_round_similarity = resource_similarity.round_similarity
-
-
-def _popcount(value):
-    return value.bit_count() if hasattr(value, 'bit_count') else bin(value).count('1')
-
-
-def _method_similarity(ha, sa, hb, sb):
-    """Continuous intra-method similarity in [0.0, 1.0].
-
-    Returns 1.0 on exact body hash match; otherwise estimates cosine similarity
-    from 128-bit SimHash (capped at 0.999 when ha != hb). Falls back to 0.0
-    when simhash is absent (older dex_index.db or abstract/native method).
-    """
-    if ha is not None and ha == hb:
-        return 1.0
-    if ha is None or hb is None:
-        return 0.0
-    if sa is None or sb is None or len(sa) != 16 or len(sb) != 16:
-        return 0.0
-    dist = _popcount(int.from_bytes(sa, 'big') ^ int.from_bytes(sb, 'big'))
-    sim = max(0.0, math.cos(math.pi * dist / 128.0))
-    return 0.999 if sim >= 1.0 else sim
-
-
-def _class_similarity(idx_a, idx_b, cls_a, cls_b):
-    """Formula B: weighted combination of method insn-weight (0.70),
-    class_strings Jaccard (0.15), and call_edges Jaccard (0.15),
-    renormalized across non-empty dimensions.
-    """
-    dims = []
-
-    ma = idx_a.get_methods_weighted(cls_a['id'])
-    mb = idx_b.get_methods_weighted(cls_b['id'])
-    if ma or mb:
-        matched_w = 0.0
-        total_w = 0
-        for key in set(ma) | set(mb):
-            ha, wa, sa = ma.get(key, (None, 0, None))
-            hb, wb, sb = mb.get(key, (None, 0, None))
-            w = max(wa, wb)
-            total_w += w
-            if ha is not None and hb is not None:
-                matched_w += w * _method_similarity(ha, sa, hb, sb)
-        if total_w > 0:
-            dims.append((0.70, matched_w / total_w))
-
-    sa = idx_a.get_strings(cls_a['id'])
-    sb = idx_b.get_strings(cls_b['id'])
-    if sa or sb:
-        dims.append((0.15, len(sa & sb) / len(sa | sb)))
-
-    ca = idx_a.get_callees(cls_a['id'])
-    cb = idx_b.get_callees(cls_b['id'])
-    if ca or cb:
-        dims.append((0.15, len(ca & cb) / len(ca | cb)))
-
-    if not dims:
-        return 1.0 if cls_a['exact_hash'] == cls_b['exact_hash'] else 0.0
-    total_dim_w = sum(w for w, _ in dims)
-    return _round_similarity(sum(w * v for w, v in dims) / total_dim_w)
-
-
-def _package_similarity(idx_a, idx_b, package_name):
-    """Whole-package DEX similarity weighted by class method_count,
-    counting exact_hash matches and 1-to-1 fuzzy_hash R8 renames as unchanged.
-    """
-    classes_a = idx_a.get_package_classes(package_name)
-    classes_b = idx_b.get_package_classes(package_name)
-    if not classes_a and not classes_b:
-        return None
-    if not classes_a or not classes_b:
-        return 0.0
-
-    common = set(classes_a) & set(classes_b)
-    only_a = set(classes_a) - common
-    only_b = set(classes_b) - common
-
-    matched_w = 0
-    total_w = 0
-    for desc in common:
-        ea, _fa, wa = classes_a[desc]
-        eb, _fb, wb = classes_b[desc]
-        w = max(wa, wb)
-        total_w += w
-        if ea == eb:
-            matched_w += w
-
-    if only_a and only_b:
-        fa_buckets = {}
-        for desc in only_a:
-            fa_buckets.setdefault(classes_a[desc][1], []).append(desc)
-        fb_buckets = {}
-        for desc in only_b:
-            fb_buckets.setdefault(classes_b[desc][1], []).append(desc)
-        matched_a = set()
-        matched_b = set()
-        for fh, da_list in fa_buckets.items():
-            db_list = fb_buckets.get(fh)
-            if db_list and len(da_list) == 1 and len(db_list) == 1:
-                da, db = da_list[0], db_list[0]
-                matched_a.add(da)
-                matched_b.add(db)
-                w = max(classes_a[da][2], classes_b[db][2])
-                matched_w += w
-                total_w += w
-        only_a -= matched_a
-        only_b -= matched_b
-
-    for desc in only_a:
-        total_w += classes_a[desc][2]
-    for desc in only_b:
-        total_w += classes_b[desc][2]
-
-    return _round_similarity(matched_w / total_w) if total_w > 0 else 1.0
-
 
 def _diff_method_keys(methods_a, methods_b):
     """Return set of changed/added method keys in B compared to A."""
@@ -1532,32 +1353,26 @@ def _diff_method_keys(methods_a, methods_b):
     return changed
 
 
-def _method_sim_score(wa_map, wb_map, key):
-    va = wa_map.get(key)
-    vb = wb_map.get(key)
-    if va is None or vb is None:
-        return None
-    ha, _wa, sa = va
-    hb, _wb, sb = vb
-    if sa is None or sb is None:
-        return None
-    return _round_similarity(_method_similarity(ha, sa, hb, sb))
-
-
-def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b, enclosing_pair):
-    """Return {dex_method_key: rounded_similarity_or_None} for changed component entrypoints."""
+def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b,
+                                   enclosing_pair, diff_db, package_name):
+    """Return {dex_method_key: similarity_or_None} for changed component entrypoints,
+    reading method similarities from dex_diff.db.
+    """
     entrypoints = COMPONENT_ENTRYPOINTS.get(component_type)
     if not entrypoints:
         return {}
-    ma_w = idx_a.get_methods_weighted(comp_a['id'])
-    mb_w = idx_b.get_methods_weighted(comp_b['id'])
-    ma = {k: v[0] for k, v in ma_w.items()}
-    mb = {k: v[0] for k, v in mb_w.items()}
+    ma = idx_a.get_methods(comp_a['id'])
+    mb = idx_b.get_methods(comp_b['id'])
+    db_methods = {}
+    cls_info = diff_db.get_class_info(comp_b['desc'], package_name) if diff_db else None
+    if cls_info:
+        db_methods = diff_db.get_changed_methods(cls_info['id'])
+
     affected = {}
     for key, hb in mb.items():
         name = key.split('(', 1)[0]
         if name in entrypoints and ma.get(key) != hb:
-            affected[key] = _method_sim_score(ma_w, mb_w, key)
+            affected[key] = db_methods.get(key)
     if not affected and enclosing_pair is not None:
         # Thin-shell inner component referencing a changed enclosing class:
         # treat as entrypoint_changed if it defines any framework entrypoint.
@@ -1567,18 +1382,24 @@ def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b,
     return {k: affected[k] for k in sorted(affected)}
 
 
-def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super_pairs):
-    """Return {dex_method_key: rounded_similarity_or_None} for changed Binder methods."""
-    ma_w = idx_a.get_methods_weighted(impl_a['id'])
-    mb_w = idx_b.get_methods_weighted(impl_b['id'])
-    ma = {k: v[0] for k, v in ma_w.items()}
-    mb = {k: v[0] for k, v in mb_w.items()}
+def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super_pairs, diff_db):
+    """Return {dex_method_key: similarity_or_None} for changed Binder methods,
+    reading method similarities from dex_diff.db.
+    """
+    ma = idx_a.get_methods(impl_a['id'])
+    mb = idx_b.get_methods(impl_b['id'])
     affected = {}
     defined_in_child = set(mb)
 
+    impl_db_methods = {}
+    if diff_db:
+        impl_info = diff_db.get_class_info(impl_b['desc'])
+        if impl_info:
+            impl_db_methods = diff_db.get_changed_methods(impl_info['id'])
+
     for key in _diff_method_keys(ma, mb):
         if not key.startswith(('<init>(', '<clinit>(')):
-            affected[key] = _method_sim_score(ma_w, mb_w, key)
+            affected[key] = impl_db_methods.get(key)
 
     # Enclosing-class propagation: match thin-shell impl methods whose name changed in enclosing.
     if enclosing_pairs:
@@ -1597,15 +1418,18 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
 
     # Superclass propagation: non-overridden AIDL methods changed in custom superclasses.
     for sa, sb in super_pairs:
-        sma_w = idx_a.get_methods_weighted(sa['id'])
-        smb_w = idx_b.get_methods_weighted(sb['id'])
-        sma = {k: v[0] for k, v in sma_w.items()}
-        smb = {k: v[0] for k, v in smb_w.items()}
+        sma = idx_a.get_methods(sa['id'])
+        smb = idx_b.get_methods(sb['id'])
+        super_db_methods = {}
+        if diff_db:
+            s_info = diff_db.get_class_info(sb['desc'])
+            if s_info:
+                super_db_methods = diff_db.get_changed_methods(s_info['id'])
         for key in _diff_method_keys(sma, smb):
             if key in defined_in_child or key.startswith(('<init>(', '<clinit>(')):
                 continue
             defined_in_child.add(key)
-            affected[key] = _method_sim_score(sma_w, smb_w, key)
+            affected[key] = super_db_methods.get(key)
 
     return {k: affected[k] for k in sorted(affected)}
 
@@ -1646,8 +1470,10 @@ def load_service_impls(dump):
     return result
 
 
-def diff_bytecode(baseline, candidate, components_result=None):
-    """Compare component classes and Binder Impl classes via dex_index.db."""
+def diff_bytecode(baseline, candidate, components_result=None, diff_db=None):
+    """Compare component classes and Binder Impl classes via dex_index.db,
+    reading all package/class/method similarity scores from dex_diff.db.
+    """
     result = {
         'available': False,
         'error': None,
@@ -1724,7 +1550,6 @@ def diff_bytecode(baseline, candidate, components_result=None):
         idx_a = DexDbIndex(db_a)
         idx_b = DexDbIndex(db_b)
 
-        pending_sim = []
         for target in targets.values():
             comp_section['total'] += 1
             cls_name = target['className']
@@ -1771,13 +1596,16 @@ def diff_bytecode(baseline, candidate, components_result=None):
                                 break
                 if changed_entry is not None:
                     ep_methods = _component_changed_entrypoints(
-                        target['type'], idx_a, idx_b, a, b, enclosing_pair)
+                        target['type'], idx_a, idx_b, a, b, enclosing_pair,
+                        diff_db, target['package'])
                     changed_entry['entrypoint_changed'] = bool(ep_methods)
                     if ep_methods:
                         changed_entry['changed_methods'] = ep_methods
+                    if sim_pair is not None and diff_db is not None:
+                        cinfo = diff_db.get_class_info(sim_pair[1]['desc'], target['package'])
+                        if cinfo is not None:
+                            changed_entry['similarity'] = cinfo['similarity']
                     comp_section['changed'].append(changed_entry)
-                    if sim_pair is not None:
-                        pending_sim.append((changed_entry, sim_pair[0], sim_pair[1]))
             elif in_b:
                 if b is None:
                     comp_section['unresolved'].append({
@@ -1856,12 +1684,14 @@ def diff_bytecode(baseline, candidate, components_result=None):
 
                 if changed_entry is not None:
                     affected = _binder_changed_methods(
-                        idx_a, idx_b, a, b, enclosing_pairs, super_pairs)
+                        idx_a, idx_b, a, b, enclosing_pairs, super_pairs, diff_db)
                     if affected:
                         changed_entry['changed_methods'] = affected
+                    if sim_pair is not None and diff_db is not None:
+                        cinfo = diff_db.get_class_info(sim_pair[1]['desc'])
+                        if cinfo is not None:
+                            changed_entry['similarity'] = cinfo['similarity']
                     binder_section['changed'].append(changed_entry)
-                    if sim_pair is not None:
-                        pending_sim.append((changed_entry, sim_pair[0], sim_pair[1]))
             elif b is not None:
                 binder_section['resolved'] += 1
                 binder_section['added'].append({'class': cls_name, 'container': b['container']})
@@ -1873,38 +1703,14 @@ def diff_bytecode(baseline, candidate, components_result=None):
                     'class': cls_name, 'reason': 'not found in baseline or candidate',
                 })
 
-        if pending_sim:
-            idx_a.prefetch_strings({ca['id'] for _, ca, _ in pending_sim})
-            idx_b.prefetch_strings({cb['id'] for _, _, cb in pending_sim})
-            for entry_obj, ca, cb in pending_sim:
-                entry_obj['similarity'] = _class_similarity(idx_a, idx_b, ca, cb)
         package_similarity = {}
-        all_dex_pkgs = set(idx_a.all_package_container_ids) | set(idx_b.all_package_container_ids)
-        if components_result:
-            apk_changed_pkgs = {
-                item['package'] for item in components_result['packages']['changed']
-                if (item.get('apk') or {}).get('changed')
-            }
-            for pkg in sorted(apk_changed_pkgs & all_dex_pkgs):
-                sim = _package_similarity(idx_a, idx_b, pkg)
-                if sim is not None:
-                    package_similarity[pkg] = sim
-            has_cls_sql = (
-                'SELECT DISTINCT ct.package FROM containers ct '
-                'WHERE ct.package IS NOT NULL '
-                'AND EXISTS (SELECT 1 FROM classes c WHERE c.container_id = ct.id)'
-            )
-            non_empty_pkgs = (
-                {row[0] for row in idx_a.conn.execute(has_cls_sql)}
-                | {row[0] for row in idx_b.conn.execute(has_cls_sql)}
-            )
-            for pkg in non_empty_pkgs - apk_changed_pkgs:
-                package_similarity[pkg] = 1.0
-        else:
-            for pkg in sorted(all_dex_pkgs):
-                sim = _package_similarity(idx_a, idx_b, pkg)
-                if sim is not None:
-                    package_similarity[pkg] = sim
+        package_resources_similarity = {}
+        if diff_db is not None:
+            for pkg_name, info in diff_db.packages_by_name.items():
+                if info['dex_similarity'] is not None:
+                    package_similarity[pkg_name] = info['dex_similarity']
+                if info['resources_similarity'] is not None:
+                    package_resources_similarity[pkg_name] = info['resources_similarity']
     except sqlite3.Error as exc:
         result['error'] = f'dex_index.db query failed: {exc}'
         return result
@@ -1927,6 +1733,7 @@ def diff_bytecode(baseline, candidate, components_result=None):
         'components': comp_section,
         'binder_impl': binder_section,
         'package_similarity': package_similarity,
+        'package_resources_similarity': package_resources_similarity,
     }
 
 
@@ -2191,6 +1998,7 @@ def merge_components(old, bytecode, baseline, candidate):
         'unresolved_classes',
     }
     pkg_sim_map = (bytecode or {}).get('package_similarity') or {}
+    pkg_res_sim_map = (bytecode or {}).get('package_resources_similarity') or {}
     result_packages = []
     for name in sorted(grouped):
         entry = grouped[name]
@@ -2225,6 +2033,8 @@ def merge_components(old, bytecode, baseline, candidate):
             detail = {'package': entry['name']}
             if entry['name'] in pkg_sim_map:
                 detail['similarity'] = pkg_sim_map[entry['name']]
+            if entry['name'] in pkg_res_sim_map:
+                detail['resources_similarity'] = pkg_res_sim_map[entry['name']]
             for key in ('uses_permissions_added', 'uses_permissions_removed',
                         'protected_broadcasts_added', 'protected_broadcasts_removed',
                         'unresolved_classes'):
@@ -2247,17 +2057,25 @@ def merge_components(old, bytecode, baseline, candidate):
     }
 
 
-def attach_resources_similarity(packages_section, components_result, baseline, candidate, workers):
-    """Attach two-layer resources_similarity to each entry in packages.changed."""
-    changed_list = packages_section.get('changed') or []
-    if not changed_list:
-        return
+def compute_all_resources_similarity(components_result, baseline, candidate, workers):
+    """Compute two-layer resources_similarity for all packages before building dex_diff.db.
 
+    Returns (resources_sim_map, apk_only_packages).
+    """
     apks_a = collect_apks(baseline)
     apks_b = collect_apks(candidate)
+    all_apk_pkgs = sorted(set(apks_a) | set(apks_b))
+
     apk_changed_pkgs = set()
+    pkg_status_map = {}
     if components_result:
-        for item in (components_result.get('packages') or {}).get('changed') or []:
+        pkgs_sec = components_result.get('packages') or {}
+        for item in pkgs_sec.get('added') or []:
+            pkg_status_map[item['package']] = 'added'
+        for item in pkgs_sec.get('removed') or []:
+            pkg_status_map[item['package']] = 'removed'
+        for item in pkgs_sec.get('changed') or []:
+            pkg_status_map[item['package']] = 'changed'
             if (item.get('apk') or {}).get('changed'):
                 apk_changed_pkgs.add(item['package'])
 
@@ -2266,14 +2084,15 @@ def attach_resources_similarity(packages_section, components_result, baseline, c
         paths_b = list((apks_b.get(pkg) or {}).values())
         if not paths_a and not paths_b:
             return None
-        if pkg not in apk_changed_pkgs and paths_a and paths_b:
+        if not paths_a or not paths_b:
+            return 0.0 if resource_similarity.has_package_resources(paths_b or paths_a) else None
+        if pkg not in apk_changed_pkgs:
             return 1.0 if resource_similarity.has_package_resources(paths_b) else None
         return resource_similarity.compute_package_resources_similarity(paths_a, paths_b)
 
     sim_map = {}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        futures = {executor.submit(compute_one, item['package']): item['package']
-                   for item in changed_list}
+        futures = {executor.submit(compute_one, pkg): pkg for pkg in all_apk_pkgs}
         for future in as_completed(futures):
             pkg = futures[future]
             try:
@@ -2282,24 +2101,48 @@ def attach_resources_similarity(packages_section, components_result, baseline, c
                 sim = None
             if sim is not None:
                 sim_map[pkg] = sim
+    return sim_map, pkg_status_map
 
-    for i, item in enumerate(changed_list):
-        pkg = item['package']
-        if pkg not in sim_map:
-            continue
-        rebuilt = {}
-        inserted = False
-        for k, v in item.items():
-            rebuilt[k] = v
-            if k == 'similarity':
-                rebuilt['resources_similarity'] = sim_map[pkg]
-                inserted = True
-            elif k == 'package' and 'similarity' not in item:
-                rebuilt['resources_similarity'] = sim_map[pkg]
-                inserted = True
-        if not inserted:
-            rebuilt['resources_similarity'] = sim_map[pkg]
-        changed_list[i] = rebuilt
+
+def collect_attack_surface_tags(baseline, candidate):
+    """Collect component/Binder class descriptors & entrypoint method names for dex_diff.db."""
+    component_pkg_descs = set()
+    component_entrypoint_names = {}
+    for dump in (baseline, candidate):
+        for (pkg, comp_type, comp_name), entry in load_component_targets(dump).items():
+            cls_name = component_target_class(comp_name, entry['component'])
+            if not cls_name:
+                continue
+            desc = 'L' + cls_name.replace('.', '/') + ';'
+            component_pkg_descs.add((pkg, desc))
+            eps = COMPONENT_ENTRYPOINTS.get(comp_type)
+            if eps:
+                component_entrypoint_names.setdefault((pkg, desc), set()).update(eps)
+
+    binder_impl_descs = set()
+    binder_aidl_method_names = {}
+    for dump in (baseline, candidate):
+        aidl_map, _ = load_aidl(dump)
+        for blocks in aidl_map.values():
+            for (kind, _desc), block in blocks.items():
+                if kind != 'java':
+                    continue
+                impl = block.get('impl')
+                if not impl:
+                    continue
+                dex_desc = 'L' + impl.replace('.', '/') + ';'
+                binder_impl_descs.add(dex_desc)
+                mnames = binder_aidl_method_names.setdefault(dex_desc, set())
+                for sig in block.get('methods') or []:
+                    norm = aidl_sig_to_norm(sig)
+                    if norm:
+                        mnames.add(norm[0])
+    return (
+        component_pkg_descs,
+        binder_impl_descs,
+        component_entrypoint_names,
+        binder_aidl_method_names,
+    )
 
 
 DEX_PRIMITIVES = {
@@ -2650,11 +2493,29 @@ def main(argv=None):
 
     components_result = diff_components(baseline, candidate, args.workers)
     services_result = diff_services(baseline, candidate)
-    bytecode = diff_bytecode(baseline, candidate, components_result)
+
+    resources_sim_map, apk_pkg_status = compute_all_resources_similarity(
+        components_result, baseline, candidate, args.workers)
+    comp_tags, binder_tags, comp_eps, binder_eps = collect_attack_surface_tags(
+        baseline, candidate)
+    dex_diff_path = candidate / 'dex_diff.db'
+    dex_diff_summary = dex_diff_db.build_dex_diff_db(
+        baseline, candidate, dex_diff_path,
+        resources_sim_map=resources_sim_map,
+        apk_only_packages=apk_pkg_status,
+        component_pkg_descs=comp_tags,
+        binder_impl_descs=binder_tags,
+        component_entrypoint_names=comp_eps,
+        binder_aidl_method_names=binder_eps,
+    )
+
+    diff_db = dex_diff_db.DexDiffDbReader(dex_diff_path)
+    try:
+        bytecode = diff_bytecode(baseline, candidate, components_result, diff_db)
+    finally:
+        diff_db.close()
 
     report['packages'] = merge_components(components_result, bytecode, baseline, candidate)
-    attach_resources_similarity(
-        report['packages'], components_result, baseline, candidate, args.workers)
     report['permissions'] = diff_permission_definitions(baseline, candidate)
     report['binder'] = merge_services(services_result, bytecode, baseline, candidate)
     report['apex'] = diff_apex(baseline, candidate)
@@ -2733,6 +2594,11 @@ def main(argv=None):
                   f"/ {binder_impl.get('resolved', 0)} resolved")
         else:
             print(f"  class diff: unavailable ({bytecode.get('error', '')})")
+        print(f'  dex diff db: {dex_diff_path} '
+              f'(packages={dex_diff_summary["packages"]}, '
+              f'changed={dex_diff_summary["changed_packages"]}, '
+              f'classes={dex_diff_summary["classes_written"]}, '
+              f'methods={dex_diff_summary["methods_written"]})')
         print(f'  wrote: {output}')
 
     return 0

@@ -134,7 +134,7 @@ python3 post_analyzer.py <workspace_dir>
 
 ```bash
 python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump>
-# 默认输出 <candidate>/diff.json
+# 默认输出 <candidate>/dex_diff.db 与 <candidate>/diff.json
 ```
 
 差异报告结构（`schema_version: 5`）、`dex_index.db` 强校验、方法/类/包 DEX 相似度与两层 APK 资源相似度见 [diff_analyzer/README.md](diff_analyzer/README.md)。
@@ -185,6 +185,7 @@ python3 AttackSurfaceExplorer/runner.py \
 ├── accessible_native_aidl.txt          # Native AIDL：可达子集
 ├── unresolved_accessible_services.txt  # 盲区服务
 ├── dex_index.db                        # 全量 DEX 特征库（SQLite）
+├── dex_diff.db                         # 可选：全量包/类/函数相似度库（SQLite）
 └── diff.json                           # 可选：镜像差异
 ```
 

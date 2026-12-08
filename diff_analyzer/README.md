@@ -1,9 +1,10 @@
 # diff_analyzer
 
-比较两个已完成分析的 ASE dump，输出镜像差异报告。默认写入：
+比较两个已完成分析的 ASE dump，默认同时输出两份产物：
 
 ```text
-<candidate>/diff.json
+<candidate>/dex_diff.db    # 全量「包 → 类 → 函数」相似度 SQLite 数据库
+<candidate>/diff.json      # 攻击面结构化差异报告（相似度直接从 dex_diff.db 提取）
 ```
 
 用于回答：新固件新增/删除了哪些包、组件、权限、Binder 接口，哪些实现类方法体发生了变化，以及包/类 DEX 与 APK 资源的量化相似度。
@@ -291,6 +292,30 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
   - 第一层（零解压）：读取包内全部 APK 的 ZIP Central Directory（排除 `AndroidManifest.xml`、根目录 `classes*.dex`、`META-INF/*`、`lib/*`、`stamp-cert-sha256`），按 `(path, crc, size)` 精确匹配，并对单侧剩余条目按 `(扩展名, size, crc)` 做 1-to-1 混淆抵消；
   - 第二层（按需解压）：仅对 CRC 变化项解压，纯 Python 解析全部 split APK 合并后的 `resources.arsc`（支持 `FLAG_SPARSE`/`FLAG_OFFSET16`/`FLAG_COMPACT` 与 `typeIdOffset`）、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件（≤ 2 MiB）；
   - 综合 `0.40 × arsc + 0.60 × files`（缺项按非空维度重归一；无资源条目时省略）。
+
+---
+
+## 全量相似度数据库（`dex_diff.db`）
+
+每次运行 `diff.py` 都会先全量计算并原子写入 `<candidate>/dex_diff.db`（固定路径，无关闭开关），再从其中提取包/类/函数级相似度写入 `diff.json`，保证两份产物数据完全一致。
+
+> [!IMPORTANT]
+> **变更剪枝约定（`storage_mode = changed_only`）**：
+> - `packages` 表包含**全量所有包与 APEX/framework 模块**；
+> - `classes` 表仅存储 `changed` / `renamed` / `added` / `removed` 的类；
+> - `methods` 表仅存储 `status = 'changed'` 类中 `changed` / `added` / `removed` 的函数。
+> - **凡是未出现在 `classes` 表或 `methods` 表中的类或函数，即表示未发生变化，相似度默认为 `1.0`。**
+
+### 表结构（包 → 类 → 函数）
+
+| 表 | 核心字段 | 说明 |
+|---|---|---|
+| `meta` | `key`, `value` | `schema_version=1`、`storage_mode=changed_only`、`baseline_dir`、`candidate_dir` 及汇总计数 |
+| `packages` | `id`, `name`, `kind`, `status`, `dex_similarity`, `resources_similarity`, `classes_*`, `methods_*` | 全量包/APEX 模块级相似度与类/方法变更统计 |
+| `classes` | `id`, `package_id`, `desc`, `old_desc`, `container_a/b`, `status`, `similarity`, `method_sim`, `string_sim`, `edge_sim`, `is_obfuscated`, `is_component`, `is_binder_impl`, `methods_*` | 变化/重命名/增删类；含公式 B 三维拆解与组件/Binder 攻击面标记 |
+| `methods` | `id`, `class_id`, `name`, `proto`, `status`, `similarity`, `insn_count_a/b`, `is_entrypoint` | 变化类中的变化/增删函数；含方法级 SimHash 相似度与入口/AIDL 标记 |
+
+内置索引：`packages(status)`、`packages(dex_similarity)`、`classes(package_id, similarity)`、`classes(desc)`、`classes(status)`、`methods(class_id, similarity)`、`methods(name)`。
 
 ---
 
