@@ -30,6 +30,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from common.progress import show_progress
+
 try:
     from . import dex_diff_db, resource_similarity
 except ImportError:
@@ -185,7 +190,7 @@ def collect_apks(dump):
     return result
 
 
-def hash_apks(apks, workers):
+def hash_apks(apks, workers, progress_cb=None, label='Hashing APKs'):
     """package -> {relative name: sha256}."""
     tasks = []
     for package, files in apks.items():
@@ -196,6 +201,8 @@ def hash_apks(apks, workers):
     if not tasks:
         return result
 
+    total = len(tasks)
+    done = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {executor.submit(sha256_file, path): (package, name)
                    for package, name, path in tasks}
@@ -205,6 +212,9 @@ def hash_apks(apks, workers):
                 result[package][name] = future.result()
             except OSError:
                 result[package][name] = None
+            done += 1
+            if progress_cb is not None:
+                progress_cb(done, total, f'{label}: {package}')
     return result
 
 
@@ -439,7 +449,7 @@ def canonical_path_permissions(component):
     return entries
 
 
-def diff_components(dump_a, dump_b, workers):
+def diff_components(dump_a, dump_b, workers, progress_cb=None):
     reasons = []
     for side, dump in (('baseline', dump_a), ('candidate', dump_b)):
         for issue in section_missing(dump, 'comp'):
@@ -465,8 +475,8 @@ def diff_components(dump_a, dump_b, workers):
 
     apks_a = collect_apks(dump_a)
     apks_b = collect_apks(dump_b)
-    hashes_a = hash_apks(apks_a, workers)
-    hashes_b = hash_apks(apks_b, workers)
+    hashes_a = hash_apks(apks_a, workers, progress_cb=progress_cb, label='Hashing baseline APKs')
+    hashes_b = hash_apks(apks_b, workers, progress_cb=progress_cb, label='Hashing candidate APKs')
 
     index_a = load_package_index(dump_a)
     index_b = load_package_index(dump_b)
@@ -1470,7 +1480,7 @@ def load_service_impls(dump):
     return result
 
 
-def diff_bytecode(baseline, candidate, components_result=None, diff_db=None):
+def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, progress_cb=None):
     """Compare component classes and Binder Impl classes via dex_index.db,
     reading all package/class/method similarity scores from dex_diff.db.
     """
@@ -1550,7 +1560,10 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None):
         idx_a = DexDbIndex(db_a)
         idx_b = DexDbIndex(db_b)
 
-        for target in targets.values():
+        total_targets = len(targets)
+        for t_idx, target in enumerate(targets.values(), 1):
+            if progress_cb is not None:
+                progress_cb(t_idx, total_targets, f'Component diff: {target["package"]}')
             comp_section['total'] += 1
             cls_name = target['className']
             in_a, in_b = target['inBaseline'], target['inCandidate']
@@ -1631,7 +1644,10 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None):
                     'container': a['container'],
                 })
 
-        for cls_name in binder_impl_names:
+        total_binders = len(binder_impl_names)
+        for b_idx, cls_name in enumerate(binder_impl_names, 1):
+            if progress_cb is not None:
+                progress_cb(b_idx, total_binders, f'Binder diff: {cls_name.rsplit(".", 1)[-1]}')
             binder_section['total'] += 1
             a = idx_a.resolve_binder(cls_name)
             b = idx_b.resolve_binder(cls_name)
@@ -2057,7 +2073,8 @@ def merge_components(old, bytecode, baseline, candidate):
     }
 
 
-def compute_all_resources_similarity(components_result, baseline, candidate, workers):
+def compute_all_resources_similarity(components_result, baseline, candidate, workers,
+                                     progress_cb=None):
     """Compute two-layer resources_similarity for all packages before building dex_diff.db.
 
     Returns (resources_sim_map, apk_only_packages).
@@ -2091,6 +2108,8 @@ def compute_all_resources_similarity(components_result, baseline, candidate, wor
         return resource_similarity.compute_package_resources_similarity(paths_a, paths_b)
 
     sim_map = {}
+    total_res = len(all_apk_pkgs)
+    done_res = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {executor.submit(compute_one, pkg): pkg for pkg in all_apk_pkgs}
         for future in as_completed(futures):
@@ -2101,6 +2120,9 @@ def compute_all_resources_similarity(components_result, baseline, candidate, wor
                 sim = None
             if sim is not None:
                 sim_map[pkg] = sim
+            done_res += 1
+            if progress_cb is not None:
+                progress_cb(done_res, total_res, f'Resources similarity: {pkg}')
     return sim_map, pkg_status_map
 
 
@@ -2491,11 +2513,17 @@ def main(argv=None):
     if missing:
         report['missing_artifacts'] = missing
 
-    components_result = diff_components(baseline, candidate, args.workers)
+    progress = (
+        None if args.quiet
+        else (lambda now, total, msg: show_progress(
+            now, total, msg, non_tty_interval=max(1, total // 20)))
+    )
+
+    components_result = diff_components(baseline, candidate, args.workers, progress_cb=progress)
     services_result = diff_services(baseline, candidate)
 
     resources_sim_map, apk_pkg_status = compute_all_resources_similarity(
-        components_result, baseline, candidate, args.workers)
+        components_result, baseline, candidate, args.workers, progress_cb=progress)
     comp_tags, binder_tags, comp_eps, binder_eps = collect_attack_surface_tags(
         baseline, candidate)
     dex_diff_path = candidate / 'dex_diff.db'
@@ -2507,11 +2535,13 @@ def main(argv=None):
         binder_impl_descs=binder_tags,
         component_entrypoint_names=comp_eps,
         binder_aidl_method_names=binder_eps,
+        progress_cb=progress,
     )
 
     diff_db = dex_diff_db.DexDiffDbReader(dex_diff_path)
     try:
-        bytecode = diff_bytecode(baseline, candidate, components_result, diff_db)
+        bytecode = diff_bytecode(
+            baseline, candidate, components_result, diff_db, progress_cb=progress)
     finally:
         diff_db.close()
 

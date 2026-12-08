@@ -301,6 +301,7 @@ def build_dex_diff_db(
     binder_impl_descs=None,
     component_entrypoint_names=None,
     binder_aidl_method_names=None,
+    progress_cb=None,
 ):
     """Build <candidate>/dex_diff.db atomically from baseline & candidate dex_index.db.
 
@@ -363,8 +364,11 @@ def build_dex_diff_db(
         pkg_plans = []
         all_changed_a_ids = set()
         all_changed_b_ids = set()
+        total_pkgs_num = len(all_pkgs)
 
-        for pkg in all_pkgs:
+        for pkg_idx, pkg in enumerate(all_pkgs, 1):
+            if progress_cb is not None:
+                progress_cb(pkg_idx, total_pkgs_num, f'DexDiff scan: {pkg}')
             ca_list = pkgs_a.get(pkg) or []
             cb_list = pkgs_b.get(pkg) or []
             kind = _package_kind(ca_list, cb_list)
@@ -549,6 +553,9 @@ def build_dex_diff_db(
         total_pkgs_changed = 0
         total_classes_written = 0
         total_methods_written = 0
+        plans_with_changes = sum(1 for p in pkg_plans if p['changed_pairs'] or p['renamed_pairs']
+                                 or p['added_classes'] or p['removed_classes'])
+        written_changed_pkgs = 0
 
         for plan in pkg_plans:
             pkg = plan['pkg']
@@ -556,6 +563,11 @@ def build_dex_diff_db(
             next_pkg_id += 1
 
             changed_pairs = plan['changed_pairs']
+            has_class_work = bool(changed_pairs or plan['renamed_pairs']
+                                  or plan['added_classes'] or plan['removed_classes'])
+            if has_class_work and progress_cb is not None:
+                written_changed_pkgs += 1
+                progress_cb(written_changed_pkgs, plans_with_changes, f'DexDiff write: {pkg}')
             if changed_pairs:
                 ca_ids = [va[0] for _d, va, _vb in changed_pairs]
                 cb_ids = [vb[0] for _d, _va, vb in changed_pairs]
@@ -768,8 +780,12 @@ def build_dex_diff_db(
             ('method_row_count', str(total_methods_written)),
         ]
         out_conn.executemany('INSERT INTO meta(key, value) VALUES(?,?)', meta_rows)
+        if progress_cb is not None:
+            progress_cb(1, 2, 'DexDiff indexing...')
         _create_indexes(out_conn)
         out_conn.commit()
+        if progress_cb is not None:
+            progress_cb(2, 2, 'DexDiff done')
         out_conn.close()
         out_conn = None
         os.replace(tmp_db, output_db)
