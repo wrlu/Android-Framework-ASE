@@ -1145,12 +1145,25 @@ def _is_stdlib_desc(desc):
     return inner.startswith(STDLIB_PREFIXES)
 
 
+COMPONENT_EXCLUDED_SUPER_PREFIXES = STDLIB_PREFIXES + (
+    'android/', 'androidx/', 'com/google/android/material/',
+)
+
+
 def _is_trackable_binder_super(desc):
     if not desc or not desc.startswith('L') or not desc.endswith(';'):
         return False
     if desc in ('Ljava/lang/Object;', 'Landroid/os/Binder;') or desc.endswith('$Stub;'):
         return False
     return not _is_stdlib_desc(desc)
+
+
+def _is_trackable_component_super(desc):
+    """Return True for custom app/OEM component base classes (excluding SDK/stdlib/androidx/material)."""
+    if not desc or not desc.startswith('L') or not desc.endswith(';'):
+        return False
+    inner = desc[1:-1]
+    return not inner.startswith(COMPONENT_EXCLUDED_SUPER_PREFIXES)
 
 
 def _desc_to_dotted(desc):
@@ -1207,6 +1220,10 @@ class DexDbIndex:
         self._desc_cache = {}
         self._methods_cache = {}
         self._callees_cache = {}
+        self._method_edges_cache = {}
+        self._has_method_call_edges = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='method_call_edges'"
+        ).fetchone())
 
     def close(self):
         try:
@@ -1328,6 +1345,48 @@ class DexDbIndex:
         self._desc_cache[cache_key] = hit
         return hit
 
+    def resolve_by_desc_in_package(self, desc, package, hint_container_id=None):
+        """Resolve a class descriptor strictly within the given package's containers
+        (plus framework JARs when the hint container is a JAR), preventing cross-APK leakage.
+        """
+        cache_key = ('pkg', package, desc, hint_container_id)
+        if cache_key in self._desc_cache:
+            return self._desc_cache[cache_key]
+        allowed = set(self.all_package_container_ids.get(package, ()))
+        if hint_container_id is not None:
+            allowed.add(hint_container_id)
+            if self.containers_by_id.get(hint_container_id, ('', '', ''))[2] in ('framework_jar', 'apex_jar'):
+                allowed.update(self.jar_container_ids)
+        rows = self.conn.execute(
+            'SELECT id, container_id, dex_entry, desc, super_desc, exact_hash '
+            'FROM classes WHERE desc = ?', (desc,)).fetchall()
+        chosen = None
+        if hint_container_id is not None:
+            for r in rows:
+                if r[1] == hint_container_id:
+                    chosen = r
+                    break
+        if chosen is None:
+            for r in rows:
+                if r[1] in allowed:
+                    chosen = r
+                    break
+        if chosen is None:
+            self._desc_cache[cache_key] = None
+            return None
+        cid = chosen[1]
+        rel_path = self.containers_by_id.get(cid, ('', '', ''))[0]
+        hit = {
+            'id': chosen[0],
+            'container_id': cid,
+            'container': f'{rel_path}!{chosen[2]}',
+            'desc': chosen[3],
+            'super_desc': chosen[4],
+            'exact_hash': chosen[5],
+        }
+        self._desc_cache[cache_key] = hit
+        return hit
+
     def get_methods(self, class_id):
         cached = self._methods_cache.get(class_id)
         if cached is not None:
@@ -1353,6 +1412,62 @@ class DexDbIndex:
         self._callees_cache[class_id] = callees
         return callees
 
+    def get_method_call_edges(self, class_id):
+        """Return {caller_key: [(callee_class_or_None, callee_key), ...]} for a class."""
+        if not self._has_method_call_edges:
+            return {}
+        cached = self._method_edges_cache.get(class_id)
+        if cached is not None:
+            return cached
+        edges = {}
+        for caller_key, callee_class, callee_key in self.conn.execute(
+                'SELECT caller_key, callee_class, callee_key '
+                'FROM method_call_edges WHERE class_id = ?', (class_id,)):
+            edges.setdefault(caller_key, []).append((callee_class, callee_key))
+        self._method_edges_cache[class_id] = edges
+        return edges
+
+
+def _propagate_changed_methods(idx_a, idx_b, cls_a, cls_b, direct_changed,
+                               external_affected=None, max_depth=8):
+    """Reverse-BFS intra-class & enclosing/super method call graph to find all
+    methods that directly or transitively invoke a changed method.
+    """
+    visited = set(direct_changed)
+    if not (idx_a._has_method_call_edges or idx_b._has_method_call_edges):
+        return visited
+
+    edges_a = idx_a.get_method_call_edges(cls_a['id']) if cls_a else {}
+    edges_b = idx_b.get_method_call_edges(cls_b['id']) if cls_b else {}
+    if not edges_a and not edges_b:
+        return visited
+
+    rev_same = {}
+    ext_seeds = set()
+    for edge_map in (edges_a, edges_b):
+        for caller_key, targets in edge_map.items():
+            for callee_class, callee_key in targets:
+                if callee_class is None:
+                    rev_same.setdefault(callee_key, set()).add(caller_key)
+                elif external_affected:
+                    ext_set = external_affected.get(callee_class)
+                    if ext_set and callee_key in ext_set:
+                        ext_seeds.add(caller_key)
+
+    visited |= ext_seeds
+    frontier = set(visited)
+    for _depth in range(max_depth):
+        if not frontier:
+            break
+        next_frontier = set()
+        for callee_key in frontier:
+            for caller_key in rev_same.get(callee_key, ()):
+                if caller_key not in visited:
+                    visited.add(caller_key)
+                    next_frontier.add(caller_key)
+        frontier = next_frontier
+    return visited
+
 
 def _diff_method_keys(methods_a, methods_b):
     """Return set of changed/added method keys in B compared to A."""
@@ -1364,9 +1479,10 @@ def _diff_method_keys(methods_a, methods_b):
 
 
 def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b,
-                                   enclosing_pair, diff_db, package_name):
+                                   enclosing_pair, super_pairs, diff_db, package_name):
     """Return {dex_method_key: similarity_or_None} for changed component entrypoints,
-    reading method similarities from dex_diff.db.
+    including transitive propagation via intra-class / enclosing-class / custom-superclass
+    method call graphs, reading method similarities from dex_diff.db.
     """
     entrypoints = COMPONENT_ENTRYPOINTS.get(component_type)
     if not entrypoints:
@@ -1378,11 +1494,57 @@ def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b,
     if cls_info and not cls_info.get('is_inline'):
         db_methods = diff_db.get_changed_methods(cls_info['id'])
 
+    direct_changed = _diff_method_keys(ma, mb)
+    ext_affected = {}
+    if enclosing_pair is not None:
+        ea, eb = enclosing_pair
+        enc_direct = _diff_method_keys(idx_a.get_methods(ea['id']), idx_b.get_methods(eb['id']))
+        enc_aff = _propagate_changed_methods(idx_a, idx_b, ea, eb, enc_direct)
+        if enc_aff:
+            ext_affected[eb['desc']] = enc_aff
+
+    # Walk custom superclasses outermost -> innermost so 2-hop chains propagate cleanly
+    super_aff_list = []
+    if super_pairs:
+        for sa, sb in reversed(super_pairs):
+            sma = idx_a.get_methods(sa['id'])
+            smb = idx_b.get_methods(sb['id'])
+            sup_direct = _diff_method_keys(sma, smb)
+            sup_aff = _propagate_changed_methods(
+                idx_a, idx_b, sa, sb, sup_direct, external_affected=ext_affected)
+            super_aff_list.append((sa, sb, sup_direct, sup_aff))
+            if sup_aff:
+                ext_affected[sb['desc']] = sup_aff
+        super_aff_list.reverse()
+
+    all_affected = _propagate_changed_methods(
+        idx_a, idx_b, comp_a, comp_b, direct_changed, external_affected=ext_affected or None)
+
     affected = {}
-    for key, hb in mb.items():
+    for key in mb:
         name = key.split('(', 1)[0]
-        if name in entrypoints and ma.get(key) != hb:
+        if name not in entrypoints:
+            continue
+        if key in direct_changed:
             affected[key] = db_methods.get(key)
+        elif key in all_affected:
+            affected[key] = None
+
+    # Inherited (non-overridden) framework entrypoints changed directly or transitively in custom base classes
+    defined_in_child = set(mb)
+    for sa, sb, sup_direct, sup_aff in super_aff_list:
+        super_db_methods = {}
+        if diff_db:
+            s_info = diff_db.get_class_info(sb['desc'], package_name)
+            if s_info and not s_info.get('is_inline'):
+                super_db_methods = diff_db.get_changed_methods(s_info['id'])
+        for key in sup_aff:
+            if key in defined_in_child:
+                continue
+            defined_in_child.add(key)
+            if key.split('(', 1)[0] in entrypoints:
+                affected[key] = super_db_methods.get(key) if key in sup_direct else None
+
     if not affected and enclosing_pair is not None:
         # Thin-shell inner component referencing a changed enclosing class:
         # treat as entrypoint_changed if it defines any framework entrypoint.
@@ -1394,6 +1556,7 @@ def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b,
 
 def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super_pairs, diff_db):
     """Return {dex_method_key: similarity_or_None} for changed Binder methods,
+    including transitive propagation via intra-class / enclosing / superclass call graphs,
     reading method similarities from dex_diff.db.
     """
     ma = idx_a.get_methods(impl_a['id'])
@@ -1407,39 +1570,60 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
         if impl_info and not impl_info.get('is_inline'):
             impl_db_methods = diff_db.get_changed_methods(impl_info['id'])
 
-    for key in _diff_method_keys(ma, mb):
+    direct_changed = _diff_method_keys(ma, mb)
+    for key in direct_changed:
         if not key.startswith(('<init>(', '<clinit>(')):
             affected[key] = impl_db_methods.get(key)
 
-    # Enclosing-class propagation: match thin-shell impl methods whose name changed in enclosing.
-    if enclosing_pairs:
-        changed_enclosing_names = set()
-        for ea, eb in enclosing_pairs:
-            ema = idx_a.get_methods(ea['id'])
-            emb = idx_b.get_methods(eb['id'])
-            for key in _diff_method_keys(ema, emb):
-                changed_enclosing_names.add(key.split('(', 1)[0])
-        if changed_enclosing_names:
-            for key in mb:
-                if key.startswith(('<init>(', '<clinit>(')):
-                    continue
-                if key.split('(', 1)[0] in changed_enclosing_names and key not in affected:
-                    affected[key] = None
+    ext_affected = {}
+    enclosing_changed_names = set()
+    for ea, eb in enclosing_pairs:
+        ema = idx_a.get_methods(ea['id'])
+        emb = idx_b.get_methods(eb['id'])
+        enc_direct = _diff_method_keys(ema, emb)
+        enc_aff = _propagate_changed_methods(idx_a, idx_b, ea, eb, enc_direct)
+        if enc_aff:
+            ext_affected[eb['desc']] = enc_aff
+        for key in enc_direct:
+            enclosing_changed_names.add(key.split('(', 1)[0])
 
-    # Superclass propagation: non-overridden AIDL methods changed in custom superclasses.
+    super_aff_list = []
     for sa, sb in super_pairs:
         sma = idx_a.get_methods(sa['id'])
         smb = idx_b.get_methods(sb['id'])
+        sup_direct = _diff_method_keys(sma, smb)
+        sup_aff = _propagate_changed_methods(idx_a, idx_b, sa, sb, sup_direct)
+        super_aff_list.append((sa, sb, sup_direct, sup_aff))
+        if sup_aff:
+            ext_affected[sb['desc']] = sup_aff
+
+    # Intra-class + enclosing + superclass call-graph reverse propagation into impl methods
+    impl_all_affected = _propagate_changed_methods(
+        idx_a, idx_b, impl_a, impl_b, direct_changed, external_affected=ext_affected)
+    for key in impl_all_affected:
+        if key in mb and not key.startswith(('<init>(', '<clinit>(')) and key not in affected:
+            affected[key] = None
+
+    # Enclosing-class name-match fallback (for older DBs without method_call_edges)
+    if enclosing_changed_names:
+        for key in mb:
+            if key.startswith(('<init>(', '<clinit>(')):
+                continue
+            if key.split('(', 1)[0] in enclosing_changed_names and key not in affected:
+                affected[key] = None
+
+    # Superclass propagation: non-overridden AIDL methods changed directly or transitively in superclasses.
+    for sa, sb, sup_direct, sup_aff in super_aff_list:
         super_db_methods = {}
         if diff_db:
             s_info = diff_db.get_class_info(sb['desc'])
             if s_info and not s_info.get('is_inline'):
                 super_db_methods = diff_db.get_changed_methods(s_info['id'])
-        for key in _diff_method_keys(sma, smb):
+        for key in sup_aff:
             if key in defined_in_child or key.startswith(('<init>(', '<clinit>(')):
                 continue
             defined_in_child.add(key)
-            affected[key] = super_db_methods.get(key)
+            affected[key] = super_db_methods.get(key) if key in sup_direct else None
 
     return {k: affected[k] for k in sorted(affected)}
 
@@ -1607,13 +1791,49 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                                     'baseline': ea['container'], 'candidate': eb['container'],
                                 }
                                 break
+                # Custom app/OEM component superclass chain (up to 2 hops, excluding SDK/androidx/material)
+                super_pairs = []
+                first_changed_super = None
+                cur_sa_desc, cur_sb_desc = a['super_desc'], b['super_desc']
+                cur_ca_id, cur_cb_id = a['container_id'], b['container_id']
+                for _depth in range(2):
+                    if not _is_trackable_component_super(cur_sb_desc):
+                        break
+                    sa_desc = cur_sa_desc if _is_trackable_component_super(cur_sa_desc) else cur_sb_desc
+                    sa = idx_a.resolve_by_desc_in_package(sa_desc, target['package'], cur_ca_id)
+                    sb = idx_b.resolve_by_desc_in_package(cur_sb_desc, target['package'], cur_cb_id)
+                    if not sa or not sb:
+                        break
+                    super_pairs.append((sa, sb))
+                    if first_changed_super is None and sa['exact_hash'] != sb['exact_hash']:
+                        first_changed_super = (sa, sb)
+                    cur_sa_desc, cur_sb_desc = sa['super_desc'], sb['super_desc']
+                    cur_ca_id, cur_cb_id = sa['container_id'], sb['container_id']
+
                 if changed_entry is not None:
                     ep_methods = _component_changed_entrypoints(
-                        target['type'], idx_a, idx_b, a, b, enclosing_pair,
+                        target['type'], idx_a, idx_b, a, b, enclosing_pair, super_pairs,
                         diff_db, target['package'])
                     changed_entry['entrypoint_changed'] = bool(ep_methods)
                     if ep_methods:
                         changed_entry['changed_methods'] = ep_methods
+                elif first_changed_super is not None:
+                    ep_methods = _component_changed_entrypoints(
+                        target['type'], idx_a, idx_b, a, b, enclosing_pair, super_pairs,
+                        diff_db, target['package'])
+                    if ep_methods:
+                        sa, sb = first_changed_super
+                        sim_pair = (sa, sb)
+                        changed_entry = {
+                            'class': cls_name, 'package': target['package'],
+                            'type': target['type'], 'body_changed': True,
+                            'super': _desc_to_raw_name(sb['desc']),
+                            'baseline': sa['container'], 'candidate': sb['container'],
+                            'entrypoint_changed': True,
+                            'changed_methods': ep_methods,
+                        }
+
+                if changed_entry is not None:
                     if sim_pair is not None and diff_db is not None:
                         cinfo = diff_db.get_class_info(sim_pair[1]['desc'], target['package'])
                         if cinfo is not None:

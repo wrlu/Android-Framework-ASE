@@ -139,7 +139,7 @@ apex
 | 字段 | 含义 |
 |------|------|
 | `added` / `removed` | 组件新增/删除 |
-| `entrypoint_changed` | 组件框架入口回调（如 `onCreate`/`onNewIntent`/`onStartCommand`/`onBind`/`onReceive`/`query`/`call` 等）直接或经类内/外部类调用链发生方法体变化 |
+| `entrypoint_changed` | 组件框架入口回调（如 `onCreate`/`onNewIntent`/`onStartCommand`/`onBind`/`onReceive`/`query`/`call` 等）直接变化，或经 `method_call_edges` 类内/外部类/自定义基类（2 跳，排除 SDK、`androidx`、`com.google.android.material`）方法级调用链（含折叠 Lambda）传递到变化的辅助方法 |
 | `changed` | 其余非入口方法体变化，或涉及 `newly_accessible` / `no_longer_accessible` 的清单变化（不含已在 `entrypoint_changed` 中的组件；不涉及可达性变化的纯清单属性改动不计入 `changed`） |
 | `newly_exported` / `newly_hidden` | `exported` 变为 true/false |
 | `permission_changed` | 组件 `android:permission` 变化 |

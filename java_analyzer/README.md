@@ -123,9 +123,10 @@ android.app.ILocaleManager.getApplicationLocales(java.lang.String, int):android.
   - `symbols`：跨类调用目标符号字典表（`id` ↔ `desc`）
   - `classes`：全量类描述符、父类、接口、访问标志、混淆标记、方法/字段数、`exact_hash`（含方法与字段指纹）、`fuzzy_hash`（全混淆无关）、`string_hash`
   - `methods`：逐方法 `exact_body_hash`、`insn_count` 与 `simhash`（16B 128-bit 归一化指令 SimHash，支撑方法级与类级连续相似度）
-  - `fields`：逐非 synthetic 字段 `name`、`type_desc`、`access_flags` 与 `value_hash`（同时覆盖编译期字面量 `initialValue` 与 `<clinit>`/`<init>` 对象引用初始化追踪，含数组/List/Set/Map 与静态块追加）
+  - `fields`：逐非 synthetic 字段 `name`、`type_desc`、`access_flags` 与 `value_hash`（同时覆盖编译期字面量 `initialValue` 与 `<clinit>`/`<init>` 对象引用初始化追踪：`<clinit>` 支持跨同类静态辅助方法追踪至深度 3，含 `initWhiteList()` 副作用填充与 `buildWhiteList()` 返回值赋值；`<init>` 按构造函数独立追踪、忽略纯参数透传 `iput <arg>` 并跨重载去重）
   - `class_strings`：高区分度字符串常量（长度 `>= 6` 且非纯数字）倒排哈希表（含 `idx_strings_class` 与 `idx_strings_hash` 索引）
   - `call_edges`：类级跨类调用边 `(caller_class_id, callee_sym_id)`（排除自环与标准库）
+  - `method_call_edges`：方法级类内、内部类→外部类及非标准库父类调用边 `(class_id, caller_key, callee_class, callee_key)`（包含经折叠 Lambda/合成方法触发的调用，供 `diff_analyzer` 反向传播至入口方法）
 - 指纹引擎（`DexFingerprint`）：过滤 `nop` / 寄存器间 `move*`、归并 DEX 指令宽度变体、归一化合成符号、匿名内部类编号（`$<digits>` → `$#ANON`，消除 `$1 → $2` 平移噪音）与非标准库 R8 短混淆符号、将 Android 资源 ID 归一化为 `#RES`；将所有 `lambda$` / `access$` / `-$$Nest$` / `$$ExternalSynthetic*` 合成方法与 Lambda 类递归折叠进其调用宿主方法的 `exact_body_hash` 与 `simhash`（不单独作为类/方法输出）。
 - Python 查询工具类：[common/dex_db.py](../common/dex_db.py) 中的 `DexIndexDB` 提供免 SQL 查询接口（支持按类名/包/哈希/字符串倒排/调用图检索）：
 

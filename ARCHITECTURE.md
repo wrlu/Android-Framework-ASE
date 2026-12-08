@@ -128,7 +128,7 @@ flowchart TD
      - 归并 DEX 编码宽度变体（`/range`、`/2addr`、`/lit8`、`/lit16`、`const-string/jumbo`、`goto/*`、`const/*`、`const-wide/*`）；
      - 归一化编译器/R8 合成符号（`$$ExternalSynthetic*`、`lambda$...$N`、`access$N`、`$r8$*`、`-$$Nest$*`）及非标准库的 R8 短混淆类名/方法名/字段名（仅豁免 `java/`、`javax/`、`kotlin/`、`dalvik/` 等标准库）；
      - 将 Android `0x01`/`0x7f` 资源 ID 常量归一化为 `#RES`。
-   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`（`schema_version=3`）、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`、`field_count`）、`methods`（`exact_body_hash`、`insn_count`、`simhash` 16B 128-bit 归一化指令 SimHash）、`fields`（`name`、`type_desc`、`access_flags`、`value_hash` 覆盖字面量与 `<clinit>`/`<init>` 对象引用初始化）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）及 `call_edges`，直接供 `diff_analyzer` 秒级离线查询。
+   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`（`schema_version=3`）、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`、`field_count`）、`methods`（`exact_body_hash`、`insn_count`、`simhash` 16B 128-bit 归一化指令 SimHash）、`fields`（`name`、`type_desc`、`access_flags`、`value_hash` 覆盖字面量、`<clinit>` 跨静态辅助方法与 `<init>` 跨重载去重初始化追踪）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）、`call_edges`（类级）及 `method_call_edges`（类内/外部类/父类方法级调用边，含折叠 Lambda），直接供 `diff_analyzer` 秒级离线查询。
 
 ### 4.4 Native 静态分析：`native_analyzer`
 零第三方 Python 依赖，扫描各分区与 `apex/`（去重软链接）的 ELF 二进制：
@@ -154,7 +154,7 @@ flowchart TD
   1. `files`：基线与候选路径；
   2. `packages`：`added`/`removed` 仅列包名；`uid_changed` 仅记录跨 `10000` 边界或 `< 10000` 内部变化（`value`/`old`）；`changed` 按包聚合，包含整包 `similarity` 与 `resources_similarity`，包级变更（`uses_permissions_*`、`protected_broadcasts_*`、`unresolved_classes`）与 `components` 平级；`components` 内将**入口回调变化（`entrypoint_changed`）**与**其余变化（`changed`，排除不涉及可达性变化的纯清单改动）**互斥拆分为对象数组 `[{"name", "similarity"?}]`；
   3. `permissions`：基于 `permissions/permissions.txt`，`definitions.added/removed` 仅列权限名，`changed` 以 `value`/`old` 记录变化字段；
-  4. `binder`：`added`/`removed`、`newly_accessible`/`newly_blocked`（最终可达/不可达集合）置于 `changed` 之前；`changed` 统一收敛接口增删改及纯 `body_changed` Java 服务，支持薄壳内部类 `enclosing` 回退与自定义父类 2 跳 `super` 回退，通过 `impl.status` + `impl.similarity`（类级）+ `methods_changed`（精确到 `service_aidl.txt` 原始签名的接口方法级变化）形成分层信号；Native 接口同步记录 `so`/`backend` 变化与同路径二进制 `so_changed` SHA-256 变更；
+  4. `binder`：`added`/`removed`、`newly_accessible`/`newly_blocked`（最终可达/不可达集合）置于 `changed` 之前；`changed` 统一收敛接口增删改及纯 `body_changed` Java 服务，支持薄壳内部类 `enclosing` 回退、自定义父类 2 跳 `super` 回退以及基于 `method_call_edges` 的类内/外部类/父类方法级调用图反向传播，通过 `impl.status` + `impl.similarity`（类级）+ `methods_changed`（精确到 `service_aidl.txt` 原始签名的接口方法级变化）形成分层信号；Native 接口同步记录 `so`/`backend` 变化与同路径二进制 `so_changed` SHA-256 变更；
   5. `apex`：仅输出新增/删除模块（含无依赖 protobuf varint 解析的 `version`、去重嵌套目录后的确定性 `digest` 与文件列表）。
 
 ### 4.7 设备端探针与动态验证：`AttackSurfaceExplorer`

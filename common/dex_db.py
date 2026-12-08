@@ -143,6 +143,9 @@ class DexIndexDB(_BaseReadOnlyDB):
         self._has_fields = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
         ).fetchone())
+        self._has_method_call_edges = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='method_call_edges'"
+        ).fetchone())
 
     def _row_to_class(self, row):
         ifaces_raw = row['interfaces'] or ''
@@ -536,6 +539,34 @@ class DexIndexDB(_BaseReadOnlyDB):
             params,
         )
         return [self._row_to_class(row) for row in rows]
+
+    def get_method_call_edges(self, class_id_or_name, package=None, caller_key=None, limit=None):
+        """Return intra-class / enclosing / superclass method call edges for a class."""
+        if not self._has_method_call_edges:
+            return []
+        cid = self._resolve_class_id(class_id_or_name, package=package)
+        if cid is None:
+            return []
+        if caller_key is not None:
+            rows = self.conn.execute(
+                'SELECT caller_key, callee_class, callee_key '
+                f'FROM method_call_edges WHERE class_id = ? AND caller_key = ?{_limit_sql(limit)}',
+                (cid, caller_key),
+            )
+        else:
+            rows = self.conn.execute(
+                'SELECT caller_key, callee_class, callee_key '
+                f'FROM method_call_edges WHERE class_id = ?{_limit_sql(limit)}',
+                (cid,),
+            )
+        return [
+            {
+                'caller_key': row['caller_key'],
+                'callee_class': row['callee_class'],
+                'callee_key': row['callee_key'],
+            }
+            for row in rows
+        ]
 
 
 class DexDiffDB(_BaseReadOnlyDB):

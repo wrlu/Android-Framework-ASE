@@ -339,36 +339,76 @@ public final class DexFingerprint {
     }
 
     /**
-     * Tracks static field writes in {@code <clinit>} and instance field writes in
-     * {@code <init>} via lightweight forward register expression tracking, so both
-     * literal and object-reference field initializers (arrays, Lists, Sets, Maps,
-     * static blocks calling add/put, new-instance) are attributed to their field.
+     * Tracks static field writes in {@code <clinit>} (including same-class static
+     * helper methods called from {@code <clinit>}, up to depth 3) and instance field
+     * writes in {@code <init>} (per-constructor deduplicated and ignoring bare
+     * parameter passthroughs), so both literal and object-reference field initializers
+     * are accurately attributed to their field.
      */
     public static Map<String, List<String>> collectFieldInitTraces(ClassDef classDef, boolean fuzzy) {
         Map<String, List<String>> traces = new HashMap<>();
         String ownerDesc = classDef.getType();
+        Map<String, Method> staticHelpers = new HashMap<>();
+        Method clinitMethod = null;
+        List<Method> initMethods = new ArrayList<>();
+
         for (Method method : classDef.getMethods()) {
             String mname = method.getName();
-            boolean isClinit = "<clinit>".equals(mname);
-            boolean isInit = "<init>".equals(mname);
-            if (!isClinit && !isInit) {
-                continue;
+            if ("<clinit>".equals(mname)) {
+                clinitMethod = method;
+            } else if ("<init>".equals(mname)) {
+                initMethods.add(method);
+            } else if ((method.getAccessFlags() & 0x8) != 0 && method.getImplementation() != null) {
+                staticHelpers.put(methodKey(method), method);
             }
-            MethodImplementation impl = method.getImplementation();
-            if (impl == null) {
-                continue;
+        }
+
+        if (clinitMethod != null && clinitMethod.getImplementation() != null) {
+            Set<String> visited = new HashSet<>();
+            visited.add(methodKey(clinitMethod));
+            traceFieldInitsInMethod(
+                    ownerDesc, clinitMethod.getImplementation(), true, fuzzy,
+                    traces, staticHelpers, visited, 0);
+        }
+
+        if (!initMethods.isEmpty()) {
+            Map<String, TreeSet<String>> ctorDedup = new HashMap<>();
+            for (Method initMethod : initMethods) {
+                MethodImplementation impl = initMethod.getImplementation();
+                if (impl == null) {
+                    continue;
+                }
+                Map<String, List<String>> perCtor = new HashMap<>();
+                traceFieldInitsInMethod(
+                        ownerDesc, impl, false, fuzzy,
+                        perCtor, Collections.emptyMap(), Collections.emptySet(), 0);
+                for (Map.Entry<String, List<String>> entry : perCtor.entrySet()) {
+                    List<String> toks = entry.getValue();
+                    if (!toks.isEmpty()) {
+                        ctorDedup.computeIfAbsent(entry.getKey(), k -> new TreeSet<>())
+                                .add(String.join(";", toks));
+                    }
+                }
             }
-            traceFieldInitsInMethod(ownerDesc, impl, isClinit, fuzzy, traces);
+            for (Map.Entry<String, TreeSet<String>> entry : ctorDedup.entrySet()) {
+                for (String canonical : entry.getValue()) {
+                    appendFieldToken(traces, entry.getKey(), canonical);
+                }
+            }
         }
         return traces;
     }
 
     private static final int MAX_FIELD_TRACE_TOKENS = 4096;
     private static final int MAX_REG_TOKENS = 256;
+    private static final int MAX_CLINIT_HELPER_DEPTH = 3;
 
-    private static void traceFieldInitsInMethod(String ownerDesc, MethodImplementation impl,
-                                                boolean isClinit, boolean fuzzy,
-                                                Map<String, List<String>> traces) {
+    private static String traceFieldInitsInMethod(String ownerDesc, MethodImplementation impl,
+                                                  boolean isClinit, boolean fuzzy,
+                                                  Map<String, List<String>> traces,
+                                                  Map<String, Method> staticHelpers,
+                                                  Set<String> visitedHelpers,
+                                                  int depth) {
         Map<Integer, ArrayPayload> arrayPayloads = new HashMap<>();
         int addr = 0;
         for (Instruction insn : impl.getInstructions()) {
@@ -381,6 +421,7 @@ public final class DexFingerprint {
         Map<Integer, List<String>> regTokens = new HashMap<>();
         Map<Integer, String> regAlias = new HashMap<>();
         String lastInvokeResult = null;
+        String returnExpr = null;
         addr = 0;
 
         for (Instruction insn : impl.getInstructions()) {
@@ -489,7 +530,7 @@ public final class DexFingerprint {
                                 for (String t : expr) {
                                     appendFieldToken(traces, fKey, t);
                                 }
-                            } else {
+                            } else if (isClinit) {
                                 appendFieldToken(traces, fKey, op + " <arg>");
                             }
                             regAlias.put(valReg, fKey);
@@ -498,7 +539,8 @@ public final class DexFingerprint {
                 }
             } else if (op.startsWith("invoke-") && insn instanceof ReferenceInstruction) {
                 int[] regs = extractInvokeRegs(insn);
-                String mref = canonicalReference(((ReferenceInstruction) insn).getReference(), fuzzy);
+                Reference rawRef = ((ReferenceInstruction) insn).getReference();
+                String mref = canonicalReference(rawRef, fuzzy);
                 boolean isStatic = op.equals("invoke-static");
                 StringBuilder call = new StringBuilder(mref).append('(');
                 int argStart = isStatic ? 0 : 1;
@@ -508,7 +550,24 @@ public final class DexFingerprint {
                 }
                 call.append(')');
                 String callStr = call.toString();
-                lastInvokeResult = callStr;
+                String helperReturn = null;
+                if (isClinit && isStatic && depth < MAX_CLINIT_HELPER_DEPTH
+                        && rawRef instanceof MethodReference) {
+                    MethodReference mr = (MethodReference) rawRef;
+                    if (ownerDesc.equals(mr.getDefiningClass())) {
+                        String hKey = methodRefKey(mr);
+                        Method helper = staticHelpers.get(hKey);
+                        if (helper != null && helper.getImplementation() != null
+                                && visitedHelpers.add(hKey)) {
+                            helperReturn = traceFieldInitsInMethod(
+                                    ownerDesc, helper.getImplementation(), true, fuzzy,
+                                    traces, staticHelpers, visitedHelpers, depth + 1);
+                        }
+                    }
+                }
+                lastInvokeResult = (helperReturn != null && !helperReturn.isEmpty())
+                        ? helperReturn
+                        : callStr;
                 if (!isStatic && regs.length > 0) {
                     int recv = regs[0];
                     appendRegToken(regTokens, recv, callStr);
@@ -526,10 +585,20 @@ public final class DexFingerprint {
                 }
                 arr.append(')');
                 lastInvokeResult = arr.toString();
+            } else if (depth > 0 && (op.equals("return-object") || op.equals("return")
+                    || op.equals("return-wide"))) {
+                if (insn instanceof OneRegisterInstruction) {
+                    int reg = ((OneRegisterInstruction) insn).getRegisterA();
+                    List<String> expr = regTokens.get(reg);
+                    if (expr != null && !expr.isEmpty()) {
+                        returnExpr = summarizeReg(regTokens, reg);
+                    }
+                }
             }
 
             addr += insn.getCodeUnits();
         }
+        return returnExpr;
     }
 
     private static String simConstToken(String op, Instruction insn, boolean fuzzy) {
@@ -725,6 +794,65 @@ public final class DexFingerprint {
     }
 
     private static final int MAX_SYNTH_FOLD_DEPTH = 3;
+
+    /**
+     * Collects intra-class, enclosing-class, and trackable-superclass method call
+     * targets invoked by {@code method} (including calls made inside folded lambda /
+     * synthetic helpers). Each returned entry is {@code [calleeClassOrNull, calleeKey]}
+     * where {@code calleeClassOrNull == null} means same-class ({@code ownerDesc}).
+     */
+    public static List<String[]> collectMethodCallEdges(Method method, String ownerDesc,
+                                                        Set<String> trackableExternalClasses,
+                                                        Map<String, Method> synthMethods,
+                                                        Map<String, List<Method>> extLambdaClasses) {
+        List<Method> scope = new ArrayList<>();
+        scope.add(method);
+        if ((synthMethods != null && !synthMethods.isEmpty())
+                || (extLambdaClasses != null && !extLambdaClasses.isEmpty())) {
+            Set<String> visited = new HashSet<>();
+            collectFoldedSynthetics(method, synthMethods, extLambdaClasses, visited, 0, scope);
+        }
+        String selfKey = methodKey(method);
+        Set<String> seen = new HashSet<>();
+        List<String[]> edges = new ArrayList<>();
+        for (Method m : scope) {
+            MethodImplementation impl = m.getImplementation();
+            if (impl == null) {
+                continue;
+            }
+            for (Instruction insn : impl.getInstructions()) {
+                if (!(insn instanceof ReferenceInstruction)) {
+                    continue;
+                }
+                Reference ref = ((ReferenceInstruction) insn).getReference();
+                if (!(ref instanceof MethodReference)) {
+                    continue;
+                }
+                MethodReference mr = (MethodReference) ref;
+                String calleeName = mr.getName();
+                if (calleeName == null || "<init>".equals(calleeName)
+                        || "<clinit>".equals(calleeName) || isSynthetic(calleeName)) {
+                    continue;
+                }
+                String defCls = mr.getDefiningClass();
+                if (defCls == null) {
+                    continue;
+                }
+                String calleeKey = methodRefKey(mr);
+                if (ownerDesc.equals(defCls)) {
+                    if (!selfKey.equals(calleeKey) && seen.add("\0" + calleeKey)) {
+                        edges.add(new String[]{null, calleeKey});
+                    }
+                } else if (trackableExternalClasses != null
+                        && trackableExternalClasses.contains(defCls)) {
+                    if (seen.add(defCls + "\0" + calleeKey)) {
+                        edges.add(new String[]{defCls, calleeKey});
+                    }
+                }
+            }
+        }
+        return edges;
+    }
 
     private static void collectFoldedSynthetics(Method method,
                                                 Map<String, Method> synthMethods,
