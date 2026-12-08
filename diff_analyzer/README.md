@@ -100,7 +100,13 @@ apex
         "added": ["com.example/com.example.New"],
         "removed": [],
         "entrypoint_changed": [
-          {"name": "com.example/com.example.MainActivity", "similarity": 0.873}
+          {
+            "name": "com.example/com.example.MainActivity",
+            "similarity": 0.873,
+            "methods_changed": [
+              {"name": "onCreate(android.os.Bundle):void", "similarity": 0.912}
+            ]
+          }
         ],
         "changed": [
           {"name": "com.example/com.example.Svc", "similarity": 0.961}
@@ -123,7 +129,7 @@ apex
 - `uid_changed`：只记录跨 `10000`（系统/应用 UID 分界）或双方都 `< 10000` 的变化；双方都 `>= 10000` 的应用 UID 重分配忽略。字段为 `value`（当前 UID）和 `old`（旧 UID）。
 - `packages.changed[].similarity`：整包 DEX 相似度（按类方法数加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；保留 3 位小数，真实值 `< 1.0` 时不向上四舍五入至 `1.0`，最高为 `0.999`；包无 DEX 类时省略）。
 - `packages.changed[].resources_similarity`：整包资源相似度（两层分析，排除 `AndroidManifest.xml`/`classes*.dex`/`META-INF/*`/`lib/*`；第一层 ZIP Central Directory 精确 CRC 匹配 + `(扩展名, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，解析 `resources.arsc` 二进制表、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件；综合 `0.40 × arsc + 0.60 × files`，缺项按非空维度重归一，真实值 `< 1.0` 上限 `0.999`；无资源条目时省略）。
-- 包内 `components`：`entrypoint_changed` 与 `changed` 为对象数组 `{"name": "...", "similarity": 0.873}`（仅清单变化的 `changed` 条目省略 `similarity`），其余分类为组件名数组。
+- 包内 `components`：`entrypoint_changed` 为对象数组 `{"name": "...", "similarity": 0.873, "methods_changed": [{"name": "onCreate(...):void", "similarity": 0.912}]}`（`methods_changed` 列出变化的框架入口回调及其方法级相似度；新增重写、经 `enclosing` 间接传播或旧版 v1 库省略方法 `similarity`），`changed` 为对象数组 `{"name": "...", "similarity": 0.961}`（仅清单变化的 `changed` 条目省略 `similarity`），其余分类为组件名数组。
 - 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` 与 `components` 平级。
 - `added` / `removed` 包不展开组件明细；下游需按包名回查候选/基线的 `all_comp.json`。
 
@@ -278,7 +284,7 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
 
 所有相似度结果保留 3 位小数，且**真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）**；真实值等于 `1.0` 时输出 `1.0`。
 
-- **方法级 DEX 相似度**：基于 `dex_index.db` 中 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash，不含绝对跳转行号），按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（`exact_body_hash` 相等直接为 `1.0`，不等时上限 `0.999`；旧版 v1 库无 `simhash` 时自动退化为 `0/1` 精确匹配）；输出于 `binder.changed[].methods_changed[].similarity`，并直接参与类级相似度加权。
+- **方法级 DEX 相似度**：基于 `dex_index.db` 中 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash，不含绝对跳转行号），按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（`exact_body_hash` 相等直接为 `1.0`，不等时上限 `0.999`；旧版 v1 库无 `simhash` 时自动退化为 `0/1` 精确匹配）；输出于 `packages.changed[].components.entrypoint_changed[].methods_changed[].similarity` 与 `binder.changed[].methods_changed[].similarity`，并直接参与类级相似度加权。
 - **类级 DEX 相似度（公式 B）**：`0.70 × 方法指令数加权相似度 + 0.15 × 类字符串 Jaccard + 0.15 × 调用边 Jaccard`（按非空维度重归一），输出于 `packages.changed[].components.entrypoint_changed[].similarity`、`changed[].similarity` 与 `binder.changed[].impl.similarity`。
 - **包级 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；单侧有 DEX 计 `0.0`，APK 未变但因清单/可达性变更进入 `packages.changed` 且含 DEX 类的包计 `1.0`，纯资源包省略。
 - **包级资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：

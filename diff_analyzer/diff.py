@@ -1532,23 +1532,39 @@ def _diff_method_keys(methods_a, methods_b):
     return changed
 
 
-def _component_entrypoint_changed(component_type, idx_a, idx_b, comp_a, comp_b, enclosing_pair):
+def _method_sim_score(wa_map, wb_map, key):
+    va = wa_map.get(key)
+    vb = wb_map.get(key)
+    if va is None or vb is None:
+        return None
+    ha, _wa, sa = va
+    hb, _wb, sb = vb
+    if sa is None or sb is None:
+        return None
+    return _round_similarity(_method_similarity(ha, sa, hb, sb))
+
+
+def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b, enclosing_pair):
+    """Return {dex_method_key: rounded_similarity_or_None} for changed component entrypoints."""
     entrypoints = COMPONENT_ENTRYPOINTS.get(component_type)
     if not entrypoints:
-        return False
-    ma = idx_a.get_methods(comp_a['id'])
-    mb = idx_b.get_methods(comp_b['id'])
+        return {}
+    ma_w = idx_a.get_methods_weighted(comp_a['id'])
+    mb_w = idx_b.get_methods_weighted(comp_b['id'])
+    ma = {k: v[0] for k, v in ma_w.items()}
+    mb = {k: v[0] for k, v in mb_w.items()}
+    affected = {}
     for key, hb in mb.items():
         name = key.split('(', 1)[0]
         if name in entrypoints and ma.get(key) != hb:
-            return True
-    if enclosing_pair is not None:
+            affected[key] = _method_sim_score(ma_w, mb_w, key)
+    if not affected and enclosing_pair is not None:
         # Thin-shell inner component referencing a changed enclosing class:
         # treat as entrypoint_changed if it defines any framework entrypoint.
         for key in mb:
             if key.split('(', 1)[0] in entrypoints:
-                return True
-    return False
+                affected[key] = None
+    return {k: affected[k] for k in sorted(affected)}
 
 
 def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super_pairs):
@@ -1560,20 +1576,9 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
     affected = {}
     defined_in_child = set(mb)
 
-    def method_sim_score(wa_map, wb_map, key):
-        va = wa_map.get(key)
-        vb = wb_map.get(key)
-        if va is None or vb is None:
-            return None
-        ha, _wa, sa = va
-        hb, _wb, sb = vb
-        if sa is None or sb is None:
-            return None
-        return _round_similarity(_method_similarity(ha, sa, hb, sb))
-
     for key in _diff_method_keys(ma, mb):
         if not key.startswith(('<init>(', '<clinit>(')):
-            affected[key] = method_sim_score(ma_w, mb_w, key)
+            affected[key] = _method_sim_score(ma_w, mb_w, key)
 
     # Enclosing-class propagation: match thin-shell impl methods whose name changed in enclosing.
     if enclosing_pairs:
@@ -1600,7 +1605,7 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
             if key in defined_in_child or key.startswith(('<init>(', '<clinit>(')):
                 continue
             defined_in_child.add(key)
-            affected[key] = method_sim_score(sma_w, smb_w, key)
+            affected[key] = _method_sim_score(sma_w, smb_w, key)
 
     return {k: affected[k] for k in sorted(affected)}
 
@@ -1765,8 +1770,11 @@ def diff_bytecode(baseline, candidate, components_result=None):
                                 }
                                 break
                 if changed_entry is not None:
-                    changed_entry['entrypoint_changed'] = _component_entrypoint_changed(
+                    ep_methods = _component_changed_entrypoints(
                         target['type'], idx_a, idx_b, a, b, enclosing_pair)
+                    changed_entry['entrypoint_changed'] = bool(ep_methods)
+                    if ep_methods:
+                        changed_entry['changed_methods'] = ep_methods
                     comp_section['changed'].append(changed_entry)
                     if sim_pair is not None:
                         pending_sim.append((changed_entry, sim_pair[0], sim_pair[1]))
@@ -2129,6 +2137,15 @@ def merge_components(old, bytecode, baseline, candidate):
             if class_info.get('similarity') is not None:
                 comp_obj['similarity'] = class_info['similarity']
             if class_info.get('entrypoint_changed'):
+                ep_methods = class_info.get('changed_methods')
+                if isinstance(ep_methods, dict) and ep_methods:
+                    methods_list = []
+                    for mkey in sorted(ep_methods, key=dex_method_key_to_java_sig):
+                        mobj = {'name': dex_method_key_to_java_sig(mkey)}
+                        if ep_methods[mkey] is not None:
+                            mobj['similarity'] = ep_methods[mkey]
+                        methods_list.append(mobj)
+                    comp_obj['methods_changed'] = methods_list
                 add(name, 'entrypoint_changed', comp_obj)
             elif class_info or is_newly_accessible or is_no_longer_accessible:
                 add(name, 'changed', comp_obj)
@@ -2313,6 +2330,14 @@ def dex_method_key_to_norm(key):
     params_raw, ret_raw = rest.rsplit(')', 1)
     params = tuple(dex_type_to_java(p) for p in params_raw.split(',') if p.strip())
     return name.strip(), params, dex_type_to_java(ret_raw)
+
+
+def dex_method_key_to_java_sig(key):
+    norm = dex_method_key_to_norm(key)
+    if not norm:
+        return key
+    name, params, ret = norm
+    return f"{name}({', '.join(params)}):{ret}"
 
 
 def strip_generics(text):
