@@ -552,6 +552,9 @@ class DexDiffDB(_BaseReadOnlyDB):
         self._has_fields = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
         ).fetchone())
+        self._has_inlines = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inline_classes'"
+        ).fetchone())
 
     def _row_to_class(self, row):
         keys = set(row.keys())
@@ -569,6 +572,7 @@ class DexDiffDB(_BaseReadOnlyDB):
             'similarity': row['similarity'],
             'method_sim': row['method_sim'],
             'field_sim': row['field_sim'] if 'field_sim' in keys else None,
+            'inline_class_sim': row['inline_class_sim'] if 'inline_class_sim' in keys else None,
             'string_sim': row['string_sim'],
             'edge_sim': row['edge_sim'],
             'is_obfuscated': bool(row['is_obfuscated']),
@@ -582,6 +586,10 @@ class DexDiffDB(_BaseReadOnlyDB):
             'fields_changed': row['fields_changed'] if 'fields_changed' in keys else 0,
             'fields_added': row['fields_added'] if 'fields_added' in keys else 0,
             'fields_removed': row['fields_removed'] if 'fields_removed' in keys else 0,
+            'inline_classes_total': row['inline_classes_total'] if 'inline_classes_total' in keys else 0,
+            'inline_classes_changed': row['inline_classes_changed'] if 'inline_classes_changed' in keys else 0,
+            'inline_classes_added': row['inline_classes_added'] if 'inline_classes_added' in keys else 0,
+            'inline_classes_removed': row['inline_classes_removed'] if 'inline_classes_removed' in keys else 0,
         }
 
     def _row_to_method(self, row):
@@ -963,11 +971,92 @@ class DexDiffDB(_BaseReadOnlyDB):
                     bucket.append(self._row_to_field(row))
         return result
 
-    def get_class_with_methods(self, class_name, package=None, method_limit=None, field_limit=None):
-        """Return class dict with embedded 'methods' and 'fields' lists of changed/added/removed members."""
+    # ---- Level 3c: Inline (inner & anonymous) classes ----
+
+    _INLINE_SELECT = (
+        'SELECT ic.*, c.desc AS outer_desc, p.name AS package_name '
+        'FROM inline_classes ic '
+        'JOIN classes c ON ic.class_id = c.id '
+        'JOIN packages p ON c.package_id = p.id'
+    )
+
+    def _row_to_inline_class(self, row):
+        return {
+            'id': row['id'],
+            'class_id': row['class_id'],
+            'package': row['package_name'],
+            'outer_desc': row['outer_desc'],
+            'outer_name': dex_desc_to_java(row['outer_desc']),
+            'name': row['name'],
+            'old_name': row['old_name'],
+            'desc': row['desc'],
+            'java_name': dex_desc_to_java(row['desc']),
+            'status': row['status'],
+            'similarity': row['similarity'],
+            'is_anonymous': bool(row['is_anonymous']),
+        }
+
+    def list_inline_classes(self, class_id_or_name=None, package=None, status=None,
+                            only_anonymous=False, limit=None):
+        """List changed/added/removed inner & anonymous classes folded under outer classes."""
+        if not self._has_inlines:
+            return []
+        clauses = []
+        params = []
+        if class_id_or_name is not None:
+            if isinstance(class_id_or_name, int):
+                clauses.append('ic.class_id = ?')
+                params.append(class_id_or_name)
+            else:
+                clauses.append('c.desc = ?')
+                params.append(to_dex_desc(class_id_or_name))
+        if package is not None:
+            clauses.append('p.name = ?')
+            params.append(package)
+        if status is not None:
+            clauses.append('ic.status = ?')
+            params.append(status)
+        if only_anonymous:
+            clauses.append('ic.is_anonymous = 1')
+        where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
+        rows = self.conn.execute(
+            f'{self._INLINE_SELECT} {where} ORDER BY p.name, c.desc, ic.name{_limit_sql(limit)}',
+            params,
+        )
+        return [self._row_to_inline_class(row) for row in rows]
+
+    def get_inline_classes_batch(self, class_ids, status=None, limit_per_class=None):
+        """Batch fetch changed/added/removed inline classes for many outer class_ids."""
+        ids = list(dict.fromkeys(int(cid) for cid in class_ids))
+        result = {cid: [] for cid in ids}
+        if not ids or not self._has_inlines:
+            return result
+        for chunk in _chunks(ids):
+            placeholders = ','.join('?' * len(chunk))
+            clauses = [f'ic.class_id IN ({placeholders})']
+            params = list(chunk)
+            if status is not None:
+                clauses.append('ic.status = ?')
+                params.append(status)
+            rows = self.conn.execute(
+                f'{self._INLINE_SELECT} WHERE {" AND ".join(clauses)} '
+                'ORDER BY ic.class_id, ic.name',
+                params,
+            )
+            for row in rows:
+                bucket = result[row['class_id']]
+                if limit_per_class is None or len(bucket) < limit_per_class:
+                    bucket.append(self._row_to_inline_class(row))
+        return result
+
+    def get_class_with_methods(self, class_name, package=None, method_limit=None,
+                               field_limit=None, inline_limit=None):
+        """Return class dict with embedded 'methods', 'fields', and 'inline_classes' lists."""
         cls = self.get_class(class_name, package=package)
         if cls is None:
             return None
         cls['methods'] = self.list_methods(class_id_or_name=cls['id'], limit=method_limit)
         cls['fields'] = self.list_fields(class_id_or_name=cls['id'], limit=field_limit)
+        cls['inline_classes'] = self.list_inline_classes(
+            class_id_or_name=cls['id'], limit=inline_limit)
         return cls

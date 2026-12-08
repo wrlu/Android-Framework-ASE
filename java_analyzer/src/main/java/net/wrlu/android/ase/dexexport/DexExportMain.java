@@ -160,18 +160,53 @@ public final class DexExportMain {
                                 DexFileFactory.loadDexContainer(spec.path.toFile(), Opcodes.getDefault());
                         List<String> entryNames = new ArrayList<>(container.getDexEntryNames());
                         Collections.sort(entryNames);
+
+                        // Pre-index synthetic methods and $$ExternalSynthetic* lambda classes
+                        // across this container so they can be folded into their calling host methods.
+                        Map<String, Method> containerSynthMethods = new HashMap<>();
+                        Map<String, List<Method>> containerExtLambdas = new HashMap<>();
+                        List<MultiDexContainer.DexEntry<? extends DexBackedDexFile>> dexEntries = new ArrayList<>();
                         for (String entryName : entryNames) {
                             MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry =
                                     container.getEntry(entryName);
                             if (entry == null) {
                                 continue;
                             }
+                            dexEntries.add(entry);
+                            for (ClassDef classDef : entry.getDexFile().getClasses()) {
+                                String cdesc = classDef.getType();
+                                if (DexFingerprint.isExternalSyntheticClass(cdesc)) {
+                                    List<Method> lambdaMethods = new ArrayList<>();
+                                    for (Method m : classDef.getMethods()) {
+                                        String mn = m.getName();
+                                        if (!"<init>".equals(mn) && !"<clinit>".equals(mn)) {
+                                            lambdaMethods.add(m);
+                                        }
+                                    }
+                                    if (!lambdaMethods.isEmpty()) {
+                                        containerExtLambdas.put(cdesc, lambdaMethods);
+                                    }
+                                } else {
+                                    for (Method m : classDef.getMethods()) {
+                                        if (DexFingerprint.isSynthetic(m.getName())) {
+                                            containerSynthMethods.put(
+                                                    cdesc + "->" + DexFingerprint.methodKey(m), m);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for (MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry : dexEntries) {
+                            String entryName = entry.getEntryName();
                             dexCount++;
                             for (ClassDef classDef : entry.getDexFile().getClasses()) {
+                                String desc = classDef.getType();
+                                if (DexFingerprint.isExternalSyntheticClass(desc)) {
+                                    continue;
+                                }
                                 long classId = nextClassId++;
                                 containerClassCount++;
-
-                                String desc = classDef.getType();
                                 String superDesc = classDef.getSuperclass();
                                 List<String> ifaces = new ArrayList<>(classDef.getInterfaces());
                                 Collections.sort(ifaces);
@@ -237,9 +272,12 @@ public final class DexExportMain {
                                         continue;
                                     }
                                     String mKey = DexFingerprint.methodKey(method);
-                                    byte[] exactBodySha1 = DexFingerprint.methodBodySha1(method, false);
-                                    byte[] fuzzyBodySha1 = DexFingerprint.methodBodySha1(method, true);
-                                    byte[] simhash = DexFingerprint.methodSimHash(method);
+                                    byte[] exactBodySha1 = DexFingerprint.methodBodySha1(
+                                            method, false, containerSynthMethods, containerExtLambdas);
+                                    byte[] fuzzyBodySha1 = DexFingerprint.methodBodySha1(
+                                            method, true, containerSynthMethods, containerExtLambdas);
+                                    byte[] simhash = DexFingerprint.methodSimHash(
+                                            method, containerSynthMethods, containerExtLambdas);
                                     exactHashes.put(mKey, DexFingerprint.toHex(exactBodySha1));
                                     fuzzyHashes.put(mKey, DexFingerprint.toHex(fuzzyBodySha1));
                                     methodRows.add(new MethodRow(

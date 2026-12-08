@@ -46,8 +46,10 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
@@ -59,6 +61,7 @@ import java.util.regex.Pattern;
 public final class DexFingerprint {
     private static final Pattern EXT_SYNTH_TYPE =
             Pattern.compile("L[^;]+\\$\\$ExternalSynthetic[^;]*;");
+    private static final Pattern ANON_SEG = Pattern.compile("\\$\\d+(?=[$;])");
     private static final Pattern LAMBDA_METHOD = Pattern.compile("lambda\\$[^$]*\\$\\d+");
     private static final Pattern ACCESS_METHOD = Pattern.compile("access\\$\\d+");
     private static final Pattern R8_SYM = Pattern.compile("\\$r8\\$[A-Za-z0-9_$]+");
@@ -624,25 +627,69 @@ public final class DexFingerprint {
         return canonical == null ? "abstract" : sha256(canonical);
     }
 
+    public static boolean isExternalSyntheticClass(String desc) {
+        return desc != null && desc.contains("$$ExternalSynthetic");
+    }
+
     public static byte[] methodBodySha1(Method method, boolean fuzzy) {
+        return methodBodySha1(method, fuzzy, Collections.emptyMap(), Collections.emptyMap());
+    }
+
+    public static byte[] methodBodySha1(Method method, boolean fuzzy,
+                                        Map<String, Method> synthMethods,
+                                        Map<String, List<Method>> extLambdaClasses) {
         String canonical = methodBodyCanonical(method, fuzzy);
-        return sha1Bytes(canonical == null ? "abstract" : canonical);
+        if (canonical == null) {
+            return sha1Bytes("abstract");
+        }
+        if ((synthMethods != null && !synthMethods.isEmpty())
+                || (extLambdaClasses != null && !extLambdaClasses.isEmpty())) {
+            List<Method> folded = new ArrayList<>();
+            Set<String> visited = new HashSet<>();
+            visited.add(method.getDefiningClass() + "->" + methodKey(method));
+            collectFoldedSynthetics(method, synthMethods, extLambdaClasses, visited, 0, folded);
+            if (!folded.isEmpty()) {
+                StringBuilder sb = new StringBuilder(canonical.length() + folded.size() * 256);
+                sb.append(canonical);
+                for (Method sm : folded) {
+                    String sc = methodBodyCanonical(sm, fuzzy);
+                    if (sc != null) {
+                        sb.append("\nSYNTH:").append(sc);
+                    }
+                }
+                canonical = sb.toString();
+            }
+        }
+        return sha1Bytes(canonical);
     }
 
     /**
      * Computes a 128-bit SimHash over normalized instruction unigrams and bigrams
      * (excluding absolute branch target indices so insertions do not cascade).
+     * Folds referenced synthetic/lambda methods into the host method's token stream.
      * Returns {@code null} for abstract/native or empty methods.
      */
     public static byte[] methodSimHash(Method method) {
+        return methodSimHash(method, Collections.emptyMap(), Collections.emptyMap());
+    }
+
+    public static byte[] methodSimHash(Method method,
+                                       Map<String, Method> synthMethods,
+                                       Map<String, List<Method>> extLambdaClasses) {
         MethodImplementation implementation = method.getImplementation();
         if (implementation == null) {
             return null;
         }
         List<String> tokens = new ArrayList<>();
-        for (Instruction instruction : implementation.getInstructions()) {
-            if (!isNoiseInstruction(instruction)) {
-                tokens.add(simInstructionToken(instruction));
+        appendSimTokens(method, tokens);
+        if ((synthMethods != null && !synthMethods.isEmpty())
+                || (extLambdaClasses != null && !extLambdaClasses.isEmpty())) {
+            List<Method> folded = new ArrayList<>();
+            Set<String> visited = new HashSet<>();
+            visited.add(method.getDefiningClass() + "->" + methodKey(method));
+            collectFoldedSynthetics(method, synthMethods, extLambdaClasses, visited, 0, folded);
+            for (Method sm : folded) {
+                appendSimTokens(sm, tokens);
             }
         }
         if (tokens.isEmpty()) {
@@ -663,6 +710,78 @@ public final class DexFingerprint {
             }
         }
         return out;
+    }
+
+    private static void appendSimTokens(Method method, List<String> tokens) {
+        MethodImplementation implementation = method.getImplementation();
+        if (implementation == null) {
+            return;
+        }
+        for (Instruction instruction : implementation.getInstructions()) {
+            if (!isNoiseInstruction(instruction)) {
+                tokens.add(simInstructionToken(instruction));
+            }
+        }
+    }
+
+    private static final int MAX_SYNTH_FOLD_DEPTH = 3;
+
+    private static void collectFoldedSynthetics(Method method,
+                                                Map<String, Method> synthMethods,
+                                                Map<String, List<Method>> extLambdaClasses,
+                                                Set<String> visited, int depth,
+                                                List<Method> out) {
+        if (depth >= MAX_SYNTH_FOLD_DEPTH) {
+            return;
+        }
+        MethodImplementation impl = method.getImplementation();
+        if (impl == null) {
+            return;
+        }
+        for (Instruction insn : impl.getInstructions()) {
+            if (!(insn instanceof ReferenceInstruction)) {
+                continue;
+            }
+            Reference ref = ((ReferenceInstruction) insn).getReference();
+            if (ref instanceof MethodReference) {
+                MethodReference mr = (MethodReference) ref;
+                String defCls = mr.getDefiningClass();
+                String key = defCls + "->" + methodRefKey(mr);
+                if (synthMethods != null) {
+                    Method sm = synthMethods.get(key);
+                    if (sm != null && visited.add(key)) {
+                        out.add(sm);
+                        collectFoldedSynthetics(sm, synthMethods, extLambdaClasses, visited, depth + 1, out);
+                    }
+                }
+                if (extLambdaClasses != null && isExternalSyntheticClass(defCls)) {
+                    List<Method> lms = extLambdaClasses.get(defCls);
+                    if (lms != null) {
+                        for (Method lm : lms) {
+                            String lkey = defCls + "->" + methodKey(lm);
+                            if (visited.add(lkey)) {
+                                out.add(lm);
+                                collectFoldedSynthetics(lm, synthMethods, extLambdaClasses, visited, depth + 1, out);
+                            }
+                        }
+                    }
+                }
+            } else if (ref instanceof TypeReference && extLambdaClasses != null) {
+                String tdesc = ((TypeReference) ref).getType();
+                if (isExternalSyntheticClass(tdesc)) {
+                    List<Method> lms = extLambdaClasses.get(tdesc);
+                    if (lms != null) {
+                        for (Method lm : lms) {
+                            String lkey = tdesc + "->" + methodKey(lm);
+                            if (visited.add(lkey)) {
+                                out.add(lm);
+                                collectFoldedSynthetics(lm, synthMethods, extLambdaClasses, visited, depth + 1, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static String simInstructionToken(Instruction instruction) {
@@ -878,6 +997,7 @@ public final class DexFingerprint {
             raw = reference.getClass().getSimpleName() + ":" + reference;
         }
         String normalized = EXT_SYNTH_TYPE.matcher(raw).replaceAll("L\\$\\$ExternalSynthetic;");
+        normalized = ANON_SEG.matcher(normalized).replaceAll("\\$#ANON");
         normalized = LAMBDA_METHOD.matcher(normalized).replaceAll("lambda\\$");
         normalized = ACCESS_METHOD.matcher(normalized).replaceAll("access\\$");
         normalized = R8_SYM.matcher(normalized).replaceAll("\\$r8\\$");

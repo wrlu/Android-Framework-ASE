@@ -121,18 +121,177 @@ def _package_kind(containers_a, containers_b):
 
 
 def _load_package_classes(conn, containers):
-    """Return {desc: (class_id, rel_path, exact_hash, fuzzy_hash, is_obfuscated, method_count, field_count)}."""
-    mapping = {}
+    """Return (outer_classes, inners_by_outer).
+
+    outer_classes: {outer_desc: (class_id, rel_path, exact_hash, fuzzy_hash,
+                                 is_obfuscated, method_count, field_count,
+                                 super_desc, interfaces)}
+    inners_by_outer: {outer_desc: {full_inner_desc: same_tuple}}
+    Skips $$ExternalSynthetic* classes (already folded into host methods).
+    """
+    raw = {}
     for cid, rel_path, _kind, _sha in containers:
-        for cls_id, desc, exact_hash, fuzzy_hash, is_obf, mcnt, fcnt in conn.execute(
-                'SELECT id, desc, exact_hash, fuzzy_hash, is_obfuscated, method_count, field_count '
+        for cls_id, desc, super_desc, ifaces, exact_hash, fuzzy_hash, is_obf, mcnt, fcnt in conn.execute(
+                'SELECT id, desc, super_desc, interfaces, exact_hash, fuzzy_hash, '
+                'is_obfuscated, method_count, field_count '
                 'FROM classes WHERE container_id = ?', (cid,)):
-            if desc not in mapping:
-                mapping[desc] = (
+            if _is_external_synthetic(desc):
+                continue
+            if desc not in raw:
+                raw[desc] = (
                     cls_id, rel_path, exact_hash, fuzzy_hash,
                     int(is_obf or 0), int(mcnt or 0), int(fcnt or 0),
+                    super_desc or '', ifaces or '',
                 )
-    return mapping
+
+    outer_classes = {}
+    inners_by_outer = {}
+    for desc, row in raw.items():
+        outer = _outer_desc(desc)
+        if outer == desc:
+            outer_classes[desc] = row
+        else:
+            inners_by_outer.setdefault(outer, {})[desc] = row
+
+    # Promote orphan inner classes (whose outer class does not exist in this package)
+    # only if needed later; keep them in inners_by_outer for cross-side check.
+    return outer_classes, inners_by_outer
+
+
+def _outer_desc(desc):
+    if not desc or '$' not in desc or not desc.startswith('L') or not desc.endswith(';'):
+        return desc
+    return desc.split('$', 1)[0] + ';'
+
+
+def _inner_suffix(desc):
+    if not desc or '$' not in desc or not desc.endswith(';'):
+        return ''
+    return desc.split('$', 1)[1][:-1]
+
+
+def _is_external_synthetic(desc):
+    return '$$ExternalSynthetic' in (desc or '')
+
+
+def _is_anonymous_inner(desc):
+    suffix = _inner_suffix(desc)
+    if not suffix:
+        return False
+    return any(seg.isdigit() for seg in suffix.split('$'))
+
+
+def _estimate_inner_weight(va_or_vb):
+    """Estimate instruction-equivalent code volume of an inner class from method/field counts."""
+    mcnt = va_or_vb[5] if va_or_vb else 0
+    fcnt = va_or_vb[6] if va_or_vb else 0
+    return max(1, mcnt * 8 + fcnt * 2)
+
+
+def _diff_inner_classes(inners_a, inners_b):
+    """Compare inner classes of one outer class, eliminating anonymous $1->$2 shift.
+
+    Returns (ic_total, ic_unch_w, changed_pairs, added_list, removed_list):
+      - ic_unch_w:     total estimated code-volume weight of unchanged inner classes
+      - changed_pairs: [(name_b, old_name_or_None, desc_b, va, vb, is_anon)]
+      - added_list:    [(name_b, desc_b, vb, is_anon)]
+      - removed_list:  [(name_a, desc_a, va, is_anon)]
+    """
+    named_a = {d: v for d, v in inners_a.items() if not _is_anonymous_inner(d)}
+    named_b = {d: v for d, v in inners_b.items() if not _is_anonymous_inner(d)}
+    anon_a = {d: v for d, v in inners_a.items() if _is_anonymous_inner(d)}
+    anon_b = {d: v for d, v in inners_b.items() if _is_anonymous_inner(d)}
+
+    ic_unch = 0
+    ic_unch_w = 0
+    changed_pairs = []
+    added_list = []
+    removed_list = []
+
+    # 1. Named inner classes: match by exact descriptor
+    for d in sorted(set(named_a) | set(named_b)):
+        va = named_a.get(d)
+        vb = named_b.get(d)
+        if va is not None and vb is not None:
+            if va[2] == vb[2]:
+                ic_unch += 1
+                ic_unch_w += _estimate_inner_weight(vb)
+            else:
+                changed_pairs.append((_inner_suffix(d), None, d, va, vb, 0))
+        elif vb is not None:
+            added_list.append((_inner_suffix(d), d, vb, 0))
+        else:
+            removed_list.append((_inner_suffix(d), d, va, 0))
+
+    # 2. Anonymous inner classes: Stage 1 exact_hash cancellation (immune to $1->$2 shift)
+    if anon_a or anon_b:
+        by_hash_a = {}
+        for d in sorted(anon_a):
+            by_hash_a.setdefault(anon_a[d][2], []).append(d)
+        by_hash_b = {}
+        for d in sorted(anon_b):
+            by_hash_b.setdefault(anon_b[d][2], []).append(d)
+
+        rem_a = []
+        rem_b = []
+        for h, la in by_hash_a.items():
+            lb = by_hash_b.get(h)
+            if lb:
+                matched = min(len(la), len(lb))
+                ic_unch += matched
+                for d in lb[:matched]:
+                    ic_unch_w += _estimate_inner_weight(anon_b[d])
+                rem_a.extend(la[matched:])
+            else:
+                rem_a.extend(la)
+        for h, lb in by_hash_b.items():
+            la = by_hash_a.get(h)
+            if la:
+                matched = min(len(la), len(lb))
+                rem_b.extend(lb[matched:])
+            else:
+                rem_b.extend(lb)
+
+        # Stage 2: pair remaining modified anonymous classes by (super_desc, interfaces)
+        if rem_a and rem_b:
+            sig_a = {}
+            for d in sorted(rem_a):
+                va = anon_a[d]
+                sig_a.setdefault((va[7], va[8]), []).append(d)
+            sig_b = {}
+            for d in sorted(rem_b):
+                vb = anon_b[d]
+                sig_b.setdefault((vb[7], vb[8]), []).append(d)
+
+            unmatched_a = []
+            unmatched_b = []
+            for sig, la in sig_a.items():
+                lb = sig_b.get(sig)
+                if not lb:
+                    unmatched_a.extend(la)
+                    continue
+                la_sorted = sorted(la, key=lambda x: (anon_a[x][5], _inner_suffix(x)))
+                lb_sorted = sorted(lb, key=lambda x: (anon_b[x][5], _inner_suffix(x)))
+                n_pair = min(len(la_sorted), len(lb_sorted))
+                for i in range(n_pair):
+                    da, db = la_sorted[i], lb_sorted[i]
+                    na, nb = _inner_suffix(da), _inner_suffix(db)
+                    changed_pairs.append((nb, na if na != nb else None, db, anon_a[da], anon_b[db], 1))
+                unmatched_a.extend(la_sorted[n_pair:])
+                unmatched_b.extend(lb_sorted[n_pair:])
+            for sig, lb in sig_b.items():
+                if sig not in sig_a:
+                    unmatched_b.extend(lb)
+            rem_a = unmatched_a
+            rem_b = unmatched_b
+
+        for d in sorted(rem_a):
+            removed_list.append((_inner_suffix(d), d, anon_a[d], 1))
+        for d in sorted(rem_b):
+            added_list.append((_inner_suffix(d), d, anon_b[d], 1))
+
+    ic_total = ic_unch + len(changed_pairs) + len(added_list) + len(removed_list)
+    return ic_total, ic_unch_w, changed_pairs, added_list, removed_list
 
 
 def _batch_load_methods(conn, class_ids, has_simhash):
@@ -244,29 +403,34 @@ def _create_schema(conn):
         );
 
         CREATE TABLE classes (
-            id                INTEGER PRIMARY KEY,
-            package_id        INTEGER NOT NULL REFERENCES packages(id),
-            desc              TEXT NOT NULL,
-            old_desc          TEXT,
-            container_a       TEXT,
-            container_b       TEXT,
-            status            TEXT NOT NULL,
-            similarity        REAL NOT NULL,
-            method_sim        REAL,
-            field_sim         REAL,
-            string_sim        REAL,
-            edge_sim          REAL,
-            is_obfuscated     INTEGER NOT NULL,
-            is_component      INTEGER NOT NULL,
-            is_binder_impl    INTEGER NOT NULL,
-            methods_total     INTEGER NOT NULL,
-            methods_changed   INTEGER NOT NULL,
-            methods_added     INTEGER NOT NULL,
-            methods_removed   INTEGER NOT NULL,
-            fields_total      INTEGER NOT NULL,
-            fields_changed    INTEGER NOT NULL,
-            fields_added      INTEGER NOT NULL,
-            fields_removed    INTEGER NOT NULL
+            id                      INTEGER PRIMARY KEY,
+            package_id              INTEGER NOT NULL REFERENCES packages(id),
+            desc                    TEXT NOT NULL,
+            old_desc                TEXT,
+            container_a             TEXT,
+            container_b             TEXT,
+            status                  TEXT NOT NULL,
+            similarity              REAL NOT NULL,
+            method_sim              REAL,
+            field_sim               REAL,
+            inline_class_sim        REAL,
+            string_sim              REAL,
+            edge_sim                REAL,
+            is_obfuscated           INTEGER NOT NULL,
+            is_component            INTEGER NOT NULL,
+            is_binder_impl          INTEGER NOT NULL,
+            methods_total           INTEGER NOT NULL,
+            methods_changed         INTEGER NOT NULL,
+            methods_added           INTEGER NOT NULL,
+            methods_removed         INTEGER NOT NULL,
+            fields_total            INTEGER NOT NULL,
+            fields_changed          INTEGER NOT NULL,
+            fields_added            INTEGER NOT NULL,
+            fields_removed          INTEGER NOT NULL,
+            inline_classes_total    INTEGER NOT NULL,
+            inline_classes_changed  INTEGER NOT NULL,
+            inline_classes_added    INTEGER NOT NULL,
+            inline_classes_removed  INTEGER NOT NULL
         );
 
         CREATE TABLE methods (
@@ -290,6 +454,17 @@ def _create_schema(conn):
             status            TEXT NOT NULL,
             is_static         INTEGER NOT NULL
         );
+
+        CREATE TABLE inline_classes (
+            id                INTEGER PRIMARY KEY,
+            class_id          INTEGER NOT NULL REFERENCES classes(id),
+            name              TEXT NOT NULL,
+            old_name          TEXT,
+            desc              TEXT NOT NULL,
+            status            TEXT NOT NULL,
+            similarity        REAL NOT NULL,
+            is_anonymous      INTEGER NOT NULL
+        );
     """)
 
 
@@ -305,19 +480,23 @@ def _create_indexes(conn):
         CREATE INDEX idx_fields_class ON fields(class_id);
         CREATE INDEX idx_fields_name ON fields(name);
         CREATE INDEX idx_fields_status ON fields(status);
+        CREATE INDEX idx_inline_classes_class ON inline_classes(class_id);
+        CREATE INDEX idx_inline_classes_desc ON inline_classes(desc);
+        CREATE INDEX idx_inline_classes_status ON inline_classes(status);
     """)
 
 
-def _flush_batches(conn, class_rows, method_rows, field_rows):
+def _flush_batches(conn, class_rows, method_rows, field_rows, inline_rows):
     if class_rows:
         conn.executemany(
             'INSERT INTO classes('
             'id, package_id, desc, old_desc, container_a, container_b, status, '
-            'similarity, method_sim, field_sim, string_sim, edge_sim, is_obfuscated, '
-            'is_component, is_binder_impl, methods_total, methods_changed, '
+            'similarity, method_sim, field_sim, inline_class_sim, string_sim, edge_sim, '
+            'is_obfuscated, is_component, is_binder_impl, methods_total, methods_changed, '
             'methods_added, methods_removed, fields_total, fields_changed, '
-            'fields_added, fields_removed) '
-            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'fields_added, fields_removed, inline_classes_total, inline_classes_changed, '
+            'inline_classes_added, inline_classes_removed) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             class_rows,
         )
         class_rows.clear()
@@ -338,6 +517,14 @@ def _flush_batches(conn, class_rows, method_rows, field_rows):
             field_rows,
         )
         field_rows.clear()
+    if inline_rows:
+        conn.executemany(
+            'INSERT INTO inline_classes('
+            'id, class_id, name, old_name, desc, status, similarity, is_anonymous) '
+            'VALUES(?,?,?,?,?,?,?,?)',
+            inline_rows,
+        )
+        inline_rows.clear()
 
 
 def build_dex_diff_db(
@@ -442,9 +629,12 @@ def build_dex_diff_db(
                 continue
 
             if not ca_list:
-                classes_b = _load_package_classes(conn_b, cb_list)
-                c_add = len(classes_b)
-                m_add = sum(v[5] for v in classes_b.values())
+                outer_b, inners_b = _load_package_classes(conn_b, cb_list)
+                for outer_d, inner_map in inners_b.items():
+                    if outer_d not in outer_b:
+                        outer_b.update(inner_map)
+                c_add = len(outer_b)
+                m_add = sum(v[5] for v in outer_b.values())
                 dex_sim = 0.0 if c_add > 0 else None
                 pkg_plans.append({
                     'pkg': pkg, 'kind': kind, 'status': 'added',
@@ -453,15 +643,18 @@ def build_dex_diff_db(
                     'c_add': c_add, 'c_rem': 0,
                     'm_total': m_add, 'm_chg': 0, 'm_add': m_add, 'm_rem': 0,
                     'changed_pairs': [], 'renamed_pairs': [],
-                    'added_classes': [(d, v) for d, v in sorted(classes_b.items())],
+                    'added_classes': [(d, v, len(inners_b.get(d, {}))) for d, v in sorted(outer_b.items())],
                     'removed_classes': [],
                 })
                 continue
 
             if not cb_list:
-                classes_a = _load_package_classes(conn_a, ca_list)
-                c_rem = len(classes_a)
-                m_rem = sum(v[5] for v in classes_a.values())
+                outer_a, inners_a = _load_package_classes(conn_a, ca_list)
+                for outer_d, inner_map in inners_a.items():
+                    if outer_d not in outer_a:
+                        outer_a.update(inner_map)
+                c_rem = len(outer_a)
+                m_rem = sum(v[5] for v in outer_a.values())
                 dex_sim = 0.0 if c_rem > 0 else None
                 pkg_plans.append({
                     'pkg': pkg, 'kind': kind, 'status': 'removed',
@@ -471,7 +664,7 @@ def build_dex_diff_db(
                     'm_total': m_rem, 'm_chg': 0, 'm_add': 0, 'm_rem': m_rem,
                     'changed_pairs': [], 'renamed_pairs': [],
                     'added_classes': [],
-                    'removed_classes': [(d, v) for d, v in sorted(classes_a.items())],
+                    'removed_classes': [(d, v, len(inners_a.get(d, {}))) for d, v in sorted(outer_a.items())],
                 })
                 continue
 
@@ -494,9 +687,19 @@ def build_dex_diff_db(
                 })
                 continue
 
-            # Container(s) changed: compare classes
-            classes_a = _load_package_classes(conn_a, ca_list)
-            classes_b = _load_package_classes(conn_b, cb_list)
+            # Container(s) changed: compare outer classes (folding inner classes under their outer class)
+            classes_a, inners_a = _load_package_classes(conn_a, ca_list)
+            classes_b, inners_b = _load_package_classes(conn_b, cb_list)
+            all_outers = set(classes_a) | set(classes_b)
+            for outer_d, inner_map in list(inners_a.items()):
+                if outer_d not in all_outers:
+                    classes_a.update(inner_map)
+                    del inners_a[outer_d]
+            for outer_d, inner_map in list(inners_b.items()):
+                if outer_d not in all_outers:
+                    classes_b.update(inner_map)
+                    del inners_b[outer_d]
+
             if not classes_a and not classes_b:
                 pkg_status = 'changed' if (res_sim is not None and res_sim < 1.0) else 'unchanged'
                 pkg_plans.append({
@@ -523,16 +726,24 @@ def build_dex_diff_db(
             for desc in sorted(common):
                 va = classes_a[desc]
                 vb = classes_b[desc]
+                ic_total, ic_unch, ic_chg_pairs, ic_added, ic_removed = _diff_inner_classes(
+                    inners_a.get(desc) or {}, inners_b.get(desc) or {}
+                )
+                inners_changed = bool(ic_chg_pairs or ic_added or ic_removed)
                 w = max(1, va[5], vb[5])
                 total_w += w
-                if va[2] == vb[2]:  # exact_hash match
+                if va[2] == vb[2] and not inners_changed:  # exact_hash match & all inners unchanged
                     c_unch += 1
                     m_unch += vb[5]
                     matched_w += w
                 else:
-                    changed_pairs.append((desc, va, vb))
+                    ic_diff = (ic_total, ic_unch, ic_chg_pairs, ic_added, ic_removed)
+                    changed_pairs.append((desc, va, vb, ic_diff))
                     all_changed_a_ids.add(va[0])
                     all_changed_b_ids.add(vb[0])
+                    for _nb, _oldn, _db, iva, ivb, _isanon in ic_chg_pairs:
+                        all_changed_a_ids.add(iva[0])
+                        all_changed_b_ids.add(ivb[0])
 
             renamed_pairs = []
             if only_a and only_b:
@@ -555,16 +766,16 @@ def build_dex_diff_db(
                         matched_w += w
                         total_w += w
                         m_unch += vb[5]
-                        renamed_pairs.append((da, db, va, vb))
+                        renamed_pairs.append((da, db, va, vb, len(inners_b.get(db, {}))))
                 only_a -= matched_a
                 only_b -= matched_b
                 renamed_pairs.sort(key=lambda x: x[1])
 
-            added_classes = [(d, classes_b[d]) for d in sorted(only_b)]
-            removed_classes = [(d, classes_a[d]) for d in sorted(only_a)]
-            for _d, va in removed_classes:
+            added_classes = [(d, classes_b[d], len(inners_b.get(d, {}))) for d in sorted(only_b)]
+            removed_classes = [(d, classes_a[d], len(inners_a.get(d, {}))) for d in sorted(only_a)]
+            for _d, va, _ic in removed_classes:
                 total_w += max(1, va[5])
-            for _d, vb in added_classes:
+            for _d, vb, _ic in added_classes:
                 total_w += max(1, vb[5])
 
             dex_sim = round_similarity(matched_w / total_w) if total_w > 0 else 1.0
@@ -598,15 +809,18 @@ def build_dex_diff_db(
         next_cls_id = 1
         next_meth_id = 1
         next_field_id = 1
+        next_inline_id = 1
         class_rows = []
         method_rows = []
         field_rows = []
+        inline_rows = []
         pkg_rows = []
 
         total_pkgs_changed = 0
         total_classes_written = 0
         total_methods_written = 0
         total_fields_written = 0
+        total_inlines_written = 0
         plans_with_changes = sum(1 for p in pkg_plans if p['changed_pairs'] or p['renamed_pairs']
                                  or p['added_classes'] or p['removed_classes'])
         written_changed_pkgs = 0
@@ -623,8 +837,14 @@ def build_dex_diff_db(
                 written_changed_pkgs += 1
                 progress_cb(written_changed_pkgs, plans_with_changes, f'DexDiff write: {pkg}')
             if changed_pairs:
-                ca_ids = [va[0] for _d, va, _vb in changed_pairs]
-                cb_ids = [vb[0] for _d, _va, vb in changed_pairs]
+                ca_ids = []
+                cb_ids = []
+                for _d, va, vb, ic_diff in changed_pairs:
+                    ca_ids.append(va[0])
+                    cb_ids.append(vb[0])
+                    for _nb, _oldn, _db, iva, ivb, _isanon in ic_diff[2]:
+                        ca_ids.append(iva[0])
+                        cb_ids.append(ivb[0])
                 methods_a_map = _batch_load_methods(conn_a, ca_ids, has_sim_a)
                 methods_b_map = _batch_load_methods(conn_b, cb_ids, has_sim_b)
                 fields_a_map = _batch_load_fields(conn_a, ca_ids, has_fields_a)
@@ -644,13 +864,13 @@ def build_dex_diff_db(
             pkg_m_add = plan['m_add']
             pkg_m_rem = plan['m_rem']
 
-            for desc, va, vb in changed_pairs:
+            for desc, va, vb, ic_diff in changed_pairs:
                 cls_id = next_cls_id
                 next_cls_id += 1
                 total_classes_written += 1
 
-                cid_a, rel_a, _ea, _fa, _obf_a, _mc_a, _fc_a = va
-                cid_b, rel_b, _eb, _fb, obf_b, _mc_b, _fc_b = vb
+                cid_a, rel_a, _ea, _fa, _obf_a, _mc_a, _fc_a, _sa_sup, _sa_if = va
+                cid_b, rel_b, _eb, _fb, obf_b, _mc_b, _fc_b, _sb_sup, _sb_if = vb
                 ma = methods_a_map.get(cid_a) or {}
                 mb = methods_b_map.get(cid_b) or {}
                 fa = fields_a_map.get(cid_a) or {}
@@ -762,27 +982,81 @@ def build_dex_diff_db(
                         next_field_id += 1
                         total_fields_written += 1
 
-                dims = []
+                # Inline (inner + anonymous) classes diff folded into outer class (code-volume weighted)
+                ic_total, ic_unch_w, ic_chg_pairs, ic_added, ic_removed = ic_diff
+                ic_matched_w = float(ic_unch_w)
+                ic_total_w = float(ic_unch_w)
+                for iname, old_iname, idesc, iva, ivb, is_anon in ic_chg_pairs:
+                    ic_sim, ic_vol = _compute_inline_class_similarity(
+                        iva[0], ivb[0],
+                        methods_a_map, methods_b_map,
+                        fields_a_map, fields_b_map,
+                        strings_a, strings_b,
+                        callees_a_map, callees_b_map,
+                    )
+                    ic_matched_w += ic_vol * ic_sim
+                    ic_total_w += ic_vol
+                    inline_rows.append((
+                        next_inline_id, cls_id, iname, old_iname, idesc,
+                        'changed', ic_sim, is_anon,
+                    ))
+                    next_inline_id += 1
+                    total_inlines_written += 1
+                for iname, idesc, ivb, is_anon in ic_added:
+                    ic_total_w += _estimate_inner_weight(ivb)
+                    inline_rows.append((
+                        next_inline_id, cls_id, iname, None, idesc,
+                        'added', 0.0, is_anon,
+                    ))
+                    next_inline_id += 1
+                    total_inlines_written += 1
+                for iname, idesc, iva, is_anon in ic_removed:
+                    ic_total_w += _estimate_inner_weight(iva)
+                    inline_rows.append((
+                        next_inline_id, cls_id, iname, None, idesc,
+                        'removed', 0.0, is_anon,
+                    ))
+                    next_inline_id += 1
+                    total_inlines_written += 1
+
+                # Code-volume proportional weighting for core body (methods + fields + inline classes),
+                # blended with secondary semantic signals (strings + call edges).
                 method_sim_val = None
                 field_sim_val = None
+                inline_sim_val = None
                 string_sim_val = None
                 edge_sim_val = None
+
+                code_matched_w = 0.0
+                code_total_w = 0.0
                 if total_mw > 0:
                     method_sim_raw = matched_mw / total_mw
                     method_sim_val = round_similarity(method_sim_raw)
-                    dims.append((0.60, method_sim_raw))
+                    code_matched_w += matched_mw
+                    code_total_w += total_mw
                 if all_fnames:
                     field_sim_raw = matched_f / len(all_fnames)
                     field_sim_val = round_similarity(field_sim_raw)
-                    dims.append((0.15, field_sim_raw))
+                    fw = len(all_fnames) * 2.0
+                    code_matched_w += fw * field_sim_raw
+                    code_total_w += fw
+                if ic_total > 0 and ic_total_w > 0:
+                    inline_sim_raw = ic_matched_w / ic_total_w
+                    inline_sim_val = round_similarity(inline_sim_raw)
+                    code_matched_w += ic_matched_w
+                    code_total_w += ic_total_w
+
+                dims = []
+                if code_total_w > 0:
+                    dims.append((0.85, code_matched_w / code_total_w))
                 if sa_set or sb_set:
                     string_sim_raw = len(sa_set & sb_set) / len(sa_set | sb_set)
                     string_sim_val = round_similarity(string_sim_raw)
-                    dims.append((0.125, string_sim_raw))
+                    dims.append((0.075, string_sim_raw))
                 if ea_set or eb_set:
                     edge_sim_raw = len(ea_set & eb_set) / len(ea_set | eb_set)
                     edge_sim_val = round_similarity(edge_sim_raw)
-                    dims.append((0.125, edge_sim_raw))
+                    dims.append((0.075, edge_sim_raw))
 
                 if dims:
                     total_dim_w = sum(w for w, _ in dims)
@@ -799,16 +1073,19 @@ def build_dex_diff_db(
 
                 class_rows.append((
                     cls_id, pkg_id, desc, None, rel_a, rel_b, 'changed',
-                    cls_sim, method_sim_val, field_sim_val, string_sim_val, edge_sim_val,
+                    cls_sim, method_sim_val, field_sim_val, inline_sim_val,
+                    string_sim_val, edge_sim_val,
                     obf_b, is_comp, is_binder, cm_total, cm_chg, cm_add, cm_rem,
                     cf_total, cf_chg, cf_add, cf_rem,
+                    ic_total, len(ic_chg_pairs), len(ic_added), len(ic_removed),
                 ))
                 if (len(class_rows) >= _INSERT_BATCH
                         or len(method_rows) >= _INSERT_BATCH
-                        or len(field_rows) >= _INSERT_BATCH):
-                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
+                        or len(field_rows) >= _INSERT_BATCH
+                        or len(inline_rows) >= _INSERT_BATCH):
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows, inline_rows)
 
-            for da, db, va, vb in plan['renamed_pairs']:
+            for da, db, va, vb, ic_cnt in plan['renamed_pairs']:
                 cls_id = next_cls_id
                 next_cls_id += 1
                 total_classes_written += 1
@@ -816,14 +1093,15 @@ def build_dex_diff_db(
                 is_binder = 1 if db in binder_impl_descs else 0
                 class_rows.append((
                     cls_id, pkg_id, db, da, va[1], vb[1], 'renamed',
-                    1.0, 1.0, 1.0 if vb[6] > 0 else None, None, None,
+                    1.0, 1.0, 1.0 if vb[6] > 0 else None, 1.0 if ic_cnt > 0 else None, None, None,
                     vb[4], is_comp, is_binder, vb[5], 0, 0, 0,
                     vb[6], 0, 0, 0,
+                    ic_cnt, 0, 0, 0,
                 ))
                 if len(class_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows, inline_rows)
 
-            for desc, vb in plan['added_classes']:
+            for desc, vb, ic_cnt in plan['added_classes']:
                 cls_id = next_cls_id
                 next_cls_id += 1
                 total_classes_written += 1
@@ -833,14 +1111,15 @@ def build_dex_diff_db(
                 pkg_m_add += vb[5]
                 class_rows.append((
                     cls_id, pkg_id, desc, None, None, vb[1], 'added',
-                    0.0, None, None, None, None,
+                    0.0, None, None, None, None, None,
                     vb[4], is_comp, is_binder, vb[5], 0, vb[5], 0,
                     vb[6], 0, vb[6], 0,
+                    ic_cnt, 0, ic_cnt, 0,
                 ))
                 if len(class_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows, inline_rows)
 
-            for desc, va in plan['removed_classes']:
+            for desc, va, ic_cnt in plan['removed_classes']:
                 cls_id = next_cls_id
                 next_cls_id += 1
                 total_classes_written += 1
@@ -850,12 +1129,13 @@ def build_dex_diff_db(
                 pkg_m_rem += va[5]
                 class_rows.append((
                     cls_id, pkg_id, desc, None, va[1], None, 'removed',
-                    0.0, None, None, None, None,
+                    0.0, None, None, None, None, None,
                     va[4], is_comp, is_binder, va[5], 0, 0, va[5],
                     va[6], 0, 0, va[6],
+                    ic_cnt, 0, 0, ic_cnt,
                 ))
                 if len(class_rows) >= _INSERT_BATCH:
-                    _flush_batches(out_conn, class_rows, method_rows, field_rows)
+                    _flush_batches(out_conn, class_rows, method_rows, field_rows, inline_rows)
 
             if plan['status'] == 'changed':
                 total_pkgs_changed += 1
@@ -867,7 +1147,7 @@ def build_dex_diff_db(
                 pkg_m_total, pkg_m_chg, pkg_m_add, pkg_m_rem,
             ))
 
-        _flush_batches(out_conn, class_rows, method_rows, field_rows)
+        _flush_batches(out_conn, class_rows, method_rows, field_rows, inline_rows)
         out_conn.executemany(
             'INSERT INTO packages('
             'id, name, kind, status, dex_similarity, resources_similarity, '
@@ -891,6 +1171,7 @@ def build_dex_diff_db(
             ('class_row_count', str(total_classes_written)),
             ('method_row_count', str(total_methods_written)),
             ('field_row_count', str(total_fields_written)),
+            ('inline_class_row_count', str(total_inlines_written)),
         ]
         out_conn.executemany('INSERT INTO meta(key, value) VALUES(?,?)', meta_rows)
         if progress_cb is not None:
@@ -909,6 +1190,7 @@ def build_dex_diff_db(
             'classes_written': total_classes_written,
             'methods_written': total_methods_written,
             'fields_written': total_fields_written,
+            'inline_classes_written': total_inlines_written,
         }
     finally:
         conn_a.close()
@@ -923,6 +1205,57 @@ def build_dex_diff_db(
                 tmp_db.unlink()
             except OSError:
                 pass
+
+
+def _compute_inline_class_similarity(cid_a, cid_b, methods_a_map, methods_b_map,
+                                     fields_a_map, fields_b_map, strings_a, strings_b,
+                                     callees_a_map, callees_b_map):
+    """Return (rounded_similarity, code_volume_weight) for a changed inner class."""
+    ma = methods_a_map.get(cid_a) or {}
+    mb = methods_b_map.get(cid_b) or {}
+    fa = fields_a_map.get(cid_a) or {}
+    fb = fields_b_map.get(cid_b) or {}
+    sa_set = strings_a.get(cid_a) or set()
+    sb_set = strings_b.get(cid_b) or set()
+    ea_set = callees_a_map.get(cid_a) or set()
+    eb_set = callees_b_map.get(cid_b) or set()
+
+    code_matched_w = 0.0
+    code_total_w = 0.0
+    if ma or mb:
+        matched_mw = 0.0
+        total_mw = 0
+        for mkey in set(ma) | set(mb):
+            mva = ma.get(mkey)
+            mvb = mb.get(mkey)
+            if mva is not None and mvb is not None:
+                w = max(mva[1], mvb[1])
+                total_mw += w
+                matched_mw += w * method_similarity_raw(mva[0], mva[2], mvb[0], mvb[2])
+            elif mvb is not None:
+                total_mw += mvb[1]
+            else:
+                total_mw += mva[1]
+        code_matched_w += matched_mw
+        code_total_w += total_mw
+    if fa or fb:
+        all_f = set(fa) | set(fb)
+        matched_f = sum(1 for k in all_f if fa.get(k) == fb.get(k))
+        code_matched_w += matched_f * 2.0
+        code_total_w += len(all_f) * 2.0
+
+    dims = []
+    if code_total_w > 0:
+        dims.append((0.85, code_matched_w / code_total_w))
+    if sa_set or sb_set:
+        dims.append((0.075, len(sa_set & sb_set) / len(sa_set | sb_set)))
+    if ea_set or eb_set:
+        dims.append((0.075, len(ea_set & eb_set) / len(ea_set | eb_set)))
+    if not dims:
+        return 0.0, 1.0
+    total_w = sum(w for w, _ in dims)
+    sim = round_similarity(sum(w * v for w, v in dims) / total_w)
+    return (0.999 if sim >= 1.0 else sim), max(1.0, code_total_w)
 
 
 class DexDiffDbReader:
@@ -945,8 +1278,12 @@ class DexDiffDbReader:
         self._class_cache = {}
         self._methods_cache = {}
         self._fields_cache = {}
+        self._inlines_cache = {}
         self._has_fields = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fields'"
+        ).fetchone())
+        self._has_inlines = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='inline_classes'"
         ).fetchone())
 
     def close(self):
@@ -964,11 +1301,12 @@ class DexDiffDbReader:
         return info['resources_similarity'] if info else None
 
     def get_class_info(self, desc, package_name=None):
-        """Return {'id', 'status', 'similarity', 'package_id'} for a changed class, or None."""
+        """Return {'id', 'status', 'similarity', 'package_id', 'is_inline'} for a changed class or inner class."""
         cache_key = (package_name, desc)
         if cache_key in self._class_cache:
             return self._class_cache[cache_key]
         row = None
+        is_inline = False
         if package_name is not None:
             pid = self.package_id_by_name.get(package_name)
             if pid is not None:
@@ -977,14 +1315,36 @@ class DexDiffDbReader:
                     'WHERE package_id = ? AND desc = ? LIMIT 1',
                     (pid, desc),
                 ).fetchone()
+                if row is None and self._has_inlines and '$' in desc:
+                    row = self.conn.execute(
+                        'SELECT ic.id, c.package_id, ic.status, ic.similarity '
+                        'FROM inline_classes ic JOIN classes c ON ic.class_id = c.id '
+                        'WHERE c.package_id = ? AND ic.desc = ? LIMIT 1',
+                        (pid, desc),
+                    ).fetchone()
+                    if row is not None:
+                        is_inline = True
         if row is None:
             row = self.conn.execute(
                 'SELECT id, package_id, status, similarity FROM classes '
                 'WHERE desc = ? ORDER BY CASE status WHEN "changed" THEN 0 ELSE 1 END, id LIMIT 1',
                 (desc,),
             ).fetchone()
+            if row is None and self._has_inlines and '$' in desc:
+                row = self.conn.execute(
+                    'SELECT ic.id, c.package_id, ic.status, ic.similarity '
+                    'FROM inline_classes ic JOIN classes c ON ic.class_id = c.id '
+                    'WHERE ic.desc = ? '
+                    'ORDER BY CASE ic.status WHEN "changed" THEN 0 ELSE 1 END, ic.id LIMIT 1',
+                    (desc,),
+                ).fetchone()
+                if row is not None:
+                    is_inline = True
         hit = (
-            {'id': row[0], 'package_id': row[1], 'status': row[2], 'similarity': row[3]}
+            {
+                'id': row[0], 'package_id': row[1], 'status': row[2],
+                'similarity': row[3], 'is_inline': is_inline,
+            }
             if row else None
         )
         self._class_cache[cache_key] = hit
@@ -1015,4 +1375,18 @@ class DexDiffDbReader:
                 if status in grouped:
                     grouped[status].append(name)
         self._fields_cache[class_row_id] = grouped
+        return grouped
+
+    def get_changed_inline_classes(self, class_row_id):
+        """Return {'added': [...], 'removed': [...], 'changed': [...]} inner class names for an outer class."""
+        if class_row_id in self._inlines_cache:
+            return self._inlines_cache[class_row_id]
+        grouped = {'added': [], 'removed': [], 'changed': []}
+        if self._has_inlines:
+            for name, status in self.conn.execute(
+                    'SELECT name, status FROM inline_classes WHERE class_id = ? ORDER BY name',
+                    (class_row_id,)):
+                if status in grouped:
+                    grouped[status].append(name)
+        self._inlines_cache[class_row_id] = grouped
         return grouped

@@ -1375,7 +1375,7 @@ def _component_changed_entrypoints(component_type, idx_a, idx_b, comp_a, comp_b,
     mb = idx_b.get_methods(comp_b['id'])
     db_methods = {}
     cls_info = diff_db.get_class_info(comp_b['desc'], package_name) if diff_db else None
-    if cls_info:
+    if cls_info and not cls_info.get('is_inline'):
         db_methods = diff_db.get_changed_methods(cls_info['id'])
 
     affected = {}
@@ -1404,7 +1404,7 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
     impl_db_methods = {}
     if diff_db:
         impl_info = diff_db.get_class_info(impl_b['desc'])
-        if impl_info:
+        if impl_info and not impl_info.get('is_inline'):
             impl_db_methods = diff_db.get_changed_methods(impl_info['id'])
 
     for key in _diff_method_keys(ma, mb):
@@ -1433,7 +1433,7 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
         super_db_methods = {}
         if diff_db:
             s_info = diff_db.get_class_info(sb['desc'])
-            if s_info:
+            if s_info and not s_info.get('is_inline'):
                 super_db_methods = diff_db.get_changed_methods(s_info['id'])
         for key in _diff_method_keys(sma, smb):
             if key in defined_in_child or key.startswith(('<init>(', '<clinit>(')):
@@ -1618,10 +1618,15 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                         cinfo = diff_db.get_class_info(sim_pair[1]['desc'], target['package'])
                         if cinfo is not None:
                             changed_entry['similarity'] = cinfo['similarity']
-                            fdiff = diff_db.get_changed_fields(cinfo['id'])
-                            for fk in ('added', 'removed', 'changed'):
-                                if fdiff[fk]:
-                                    changed_entry[f'fields_{fk}'] = fdiff[fk]
+                            if not cinfo.get('is_inline'):
+                                fdiff = diff_db.get_changed_fields(cinfo['id'])
+                                for fk in ('added', 'removed', 'changed'):
+                                    if fdiff[fk]:
+                                        changed_entry[f'fields_{fk}'] = fdiff[fk]
+                                idiff = diff_db.get_changed_inline_classes(cinfo['id'])
+                                for ik in ('added', 'removed', 'changed'):
+                                    if idiff[ik]:
+                                        changed_entry[f'inline_classes_{ik}'] = idiff[ik]
                     comp_section['changed'].append(changed_entry)
             elif in_b:
                 if b is None:
@@ -1711,10 +1716,15 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                         cinfo = diff_db.get_class_info(sim_pair[1]['desc'])
                         if cinfo is not None:
                             changed_entry['similarity'] = cinfo['similarity']
-                            fdiff = diff_db.get_changed_fields(cinfo['id'])
-                            for fk in ('added', 'removed', 'changed'):
-                                if fdiff[fk]:
-                                    changed_entry[f'fields_{fk}'] = fdiff[fk]
+                            if not cinfo.get('is_inline'):
+                                fdiff = diff_db.get_changed_fields(cinfo['id'])
+                                for fk in ('added', 'removed', 'changed'):
+                                    if fdiff[fk]:
+                                        changed_entry[f'fields_{fk}'] = fdiff[fk]
+                                idiff = diff_db.get_changed_inline_classes(cinfo['id'])
+                                for ik in ('added', 'removed', 'changed'):
+                                    if idiff[ik]:
+                                        changed_entry[f'inline_classes_{ik}'] = idiff[ik]
                     binder_section['changed'].append(changed_entry)
             elif b is not None:
                 binder_section['resolved'] += 1
@@ -1808,6 +1818,9 @@ def class_status(lookup_key, maps):
             'fields_added': item.get('fields_added') or [],
             'fields_removed': item.get('fields_removed') or [],
             'fields_changed': item.get('fields_changed') or [],
+            'inline_classes_added': item.get('inline_classes_added') or [],
+            'inline_classes_removed': item.get('inline_classes_removed') or [],
+            'inline_classes_changed': item.get('inline_classes_changed') or [],
             'baseline': item.get('baseline'),
             'candidate': item.get('candidate'),
         }
@@ -1970,7 +1983,9 @@ def merge_components(old, bytecode, baseline, candidate):
             comp_obj = {'name': component['name']}
             if class_info.get('similarity') is not None:
                 comp_obj['similarity'] = class_info['similarity']
-            for fkey in ('fields_added', 'fields_removed', 'fields_changed'):
+            for fkey in ('fields_added', 'fields_removed', 'fields_changed',
+                         'inline_classes_added', 'inline_classes_removed',
+                         'inline_classes_changed'):
                 if class_info.get(fkey):
                     comp_obj[fkey] = class_info[fkey]
             if class_info.get('entrypoint_changed'):
@@ -2270,7 +2285,9 @@ def merge_services(old, bytecode, baseline, candidate):
         status = info.get('status') or 'unchanged'
         fields = {
             fkey: info[fkey]
-            for fkey in ('fields_added', 'fields_removed', 'fields_changed')
+            for fkey in ('fields_added', 'fields_removed', 'fields_changed',
+                         'inline_classes_added', 'inline_classes_removed',
+                         'inline_classes_changed')
             if info.get(fkey)
         }
         return (
@@ -2651,7 +2668,8 @@ def main(argv=None):
               f'changed={dex_diff_summary["changed_packages"]}, '
               f'classes={dex_diff_summary["classes_written"]}, '
               f'methods={dex_diff_summary["methods_written"]}, '
-              f'fields={dex_diff_summary["fields_written"]})')
+              f'fields={dex_diff_summary["fields_written"]}, '
+              f'inline_classes={dex_diff_summary["inline_classes_written"]})')
         print(f'  wrote: {output}')
 
     return 0
