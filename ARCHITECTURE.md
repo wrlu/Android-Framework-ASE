@@ -146,7 +146,8 @@ flowchart TD
 - **APK SHA256 运行期剪枝与跨包隔离**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；组件类比对与回填严格按 `(package, className)` 隔离并统一支持 `activity-alias → targetActivity`，避免跨包同名三方/AndroidX 组件类串扰。
 - **类级/包级 DEX 相似度与两层 APK 资源相似度**：
   - **方法级与类级相似度**：方法级基于 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash，且已将 `lambda$`/`access$`/`-$$Nest$`/`$$ExternalSynthetic*` 递归折叠进调用宿主方法）按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度，输出于组件 `entrypoint_changed[].methods_changed` 与 `binder.changed[].methods_changed` 对象数组并直接参与类级加权；类级按顶层外部类聚合（全部内部类与匿名内部类归入 `inline_classes` 表并消除匿名类 `$1 → $2` 编号平移），采用**按实际代码量比例分配**的动态加权（85% 核心代码体按方法指令总量 $W_m$、字段权重 $W_f$ 与内部类代码量 $W_i$ 占比动态分配 + 7.5% 字符串 Jaccard + 7.5% 调用边 Jaccard，缺项重归一），输出于 `dex_diff.db` 及 `diff.json`（可选附带 `fields_*` 与 `inline_classes_*`）；
-  - **整包 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；
+  - **统一 SimHash 近似配对（R8 强混淆类 + 类内方法改名/签名变化）**：类级与方法级共用同一套 128-bit SimHash + 确定性贪心 1-to-1 最大权配对引擎（`_simhash_fuzzy_pair`，大规模集合自动启用 16-band × 8-bit LSH 索引）。对 R8 强混淆包中 `exact_hash` 不同的同名混淆类先释放防错配，经 `fuzzy_hash` 精确重命名抵消后，将剩余混淆类的方法 SimHash 按指令数加权聚合为类级 SimHash 执行“改名 + 改代码”配对（写入 `classes.old_desc` 并产出完整方法明细）；对类内未精确匹配的方法同步执行近似配对，消除参数变化/方法重命名导致的 `removed + added` 拆分；
+  - **整包 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配、`fuzzy_hash` R8 重命名抵消及 `changed` 类（含 R8 近似配对类）的类级相似度贡献；
   - **整包两层资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：第一层扫描 ZIP Central Directory（零解压）做 CRC 精确匹配与 `(ext, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，纯 Python 解析 `resources.arsc`（含 split APK 合并、`FLAG_SPARSE`/`FLAG_OFFSET16`/`FLAG_COMPACT` 与 `typeIdOffset`）、AXML（归一化 `0x01`/`0x7f` 资源 ID）及文本 `assets/**`，综合 `0.40 × arsc + 0.60 × files`；
   - **舍入规则**：保留 3 位小数，真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）。
 - **精简、面向下游扫描器的五段式 Schema**：

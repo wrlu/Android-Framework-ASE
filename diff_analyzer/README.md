@@ -285,12 +285,13 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
 
 所有相似度结果保留 3 位小数，且**真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）**；真实值等于 `1.0` 时输出 `1.0`。
 
-- **方法级 DEX 相似度**：基于 `dex_index.db` 中 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash，不含绝对跳转行号），按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（`exact_body_hash` 相等直接为 `1.0`，不等时上限 `0.999`；旧版 v1 库无 `simhash` 时自动退化为 `0/1` 精确匹配）；输出于 `packages.changed[].components.entrypoint_changed[].methods_changed[].similarity` 与 `binder.changed[].methods_changed[].similarity`，并直接参与类级相似度加权。
+- **方法级 DEX 相似度**：基于 `dex_index.db` 中 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash，不含绝对跳转行号），按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（`exact_body_hash` 相等直接为 `1.0`，不等时上限 `0.999`；旧版 v1 库无 `simhash` 时自动退化为 `0/1` 精确匹配）。对于类内未精确匹配的方法（如参数增删 `foo(I)V → foo(IZ)V` 或 R8 方法重命名 `a() → b()`），通过统一 128-bit SimHash 近似配对引擎（`_simhash_fuzzy_pair`，支持 exact_hash 预配对、代码量比值护栏、`<init>`/`<clinit>` 隔离与确定性贪心 1-to-1 最大权匹配）自动归类为 `changed` 而非 `removed + added`。输出于 `packages.changed[].components.entrypoint_changed[].methods_changed[].similarity` 与 `binder.changed[].methods_changed[].similarity`，并直接参与类级相似度加权。
 - **类级 DEX 相似度**：采用**按实际代码量比例分配**的动态加权（Lambda/合成方法变更自动折叠计入宿主方法，内部类与匿名内部类统一归入顶层外部类管理并消除匿名类 `$1 → $2` 编号平移影响）：
   - **核心代码体（85%）**：按实际代码体量动态合并方法、全局变量与内部类三项，即 $\frac{W_m \cdot S_m + W_f \cdot S_f + W_i \cdot S_i}{W_m + W_f + W_i}$，其中 $W_m = \sum \max(\text{insn}_a, \text{insn}_b)$ 为外部类方法指令总量，$W_f = 2 \times |\text{fields}|$ 为字段权重，$W_i = \sum \text{vol}(\text{inner})$ 为全部内部类实际/估算代码总量；纯常量白名单类自动以字段为主导，重逻辑大类自动以方法为主导，薄壳外部类 + 重内部类自动以内部类为主导；
   - **辅助语义信号（15%）**：`0.075 × 类字符串 Jaccard + 0.075 × 调用边 Jaccard`（缺项按非空维度重归一）；
+  - **R8 强混淆类防错配与近似配对**：当双侧同名混淆类（含 `La0a;` 等根包短名）的 `exact_hash` 不同时，不盲目按同名强配，而是释放进入统一两阶段配对池：Stage 1 按 `fuzzy_hash` 精确抵消未改代码的 R8 移位类（`renamed`），Stage 2 将剩余混淆类的逐方法 128-bit SimHash 按指令数加权聚合为类级 128-bit SimHash，复用与方法级相同的 `_simhash_fuzzy_pair` 引擎（大规模包自动启用 16-band × 8-bit LSH 加速，叠加 SDK 父类一致性护栏与字符串 Jaccard 细化）配对“改名 + 改代码”的类，记为 `status = 'changed'` 并在 `classes.old_desc` 保留旧类名；
   - 输出于 `packages.changed[].components.entrypoint_changed[].similarity`、`changed[].similarity`、`binder.changed[].impl.similarity` 及 `dex_diff.db` 的 `classes` 表。
-- **包级 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；单侧有 DEX 计 `0.0`，APK 未变但因清单/可达性变更进入 `packages.changed` 且含 DEX 类的包计 `1.0`，纯资源包省略。
+- **包级 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配、`fuzzy_hash` R8 重命名抵消及 `changed` 类（含 R8 近似配对类）的类级相似度贡献；单侧有 DEX 计 `0.0`，APK 未变但因清单/可达性变更进入 `packages.changed` 且含 DEX 类的包计 `1.0`，纯资源包省略。
 - **包级资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：
   - 第一层（零解压）：读取包内全部 APK 的 ZIP Central Directory（排除 `AndroidManifest.xml`、根目录 `classes*.dex`、`META-INF/*`、`lib/*`、`stamp-cert-sha256`），按 `(path, crc, size)` 精确匹配，并对单侧剩余条目按 `(扩展名, size, crc)` 做 1-to-1 混淆抵消；
   - 第二层（按需解压）：仅对 CRC 变化项解压，纯 Python 解析全部 split APK 合并后的 `resources.arsc`（支持 `FLAG_SPARSE`/`FLAG_OFFSET16`/`FLAG_COMPACT` 与 `typeIdOffset`）、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件（≤ 2 MiB）；

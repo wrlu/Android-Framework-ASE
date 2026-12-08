@@ -35,6 +35,27 @@ def _popcount(value):
     return value.bit_count() if hasattr(value, 'bit_count') else bin(value).count('1')
 
 
+# Precompute 256 -> 8 signed bits (+1/-1) for fast 128-bit SimHash aggregation
+_BYTE_TO_SIGNS = tuple(
+    tuple(1 if (b & (1 << (7 - i))) else -1 for i in range(8))
+    for b in range(256)
+)
+
+_LSH_MAX_BUCKET = 256
+_LSH_DIRECT_PRODUCT = 30000
+
+
+def _simhash_bytes_to_int(sh):
+    if sh is None or len(sh) != 16:
+        return None
+    return int.from_bytes(sh, 'big')
+
+
+def _simhash_cosine(sh_a_int, sh_b_int):
+    dist = _popcount(sh_a_int ^ sh_b_int)
+    return max(0.0, math.cos(math.pi * dist / 128.0))
+
+
 def method_similarity_raw(ha, sa, hb, sb):
     """Continuous intra-method similarity in [0.0, 1.0].
 
@@ -48,9 +69,397 @@ def method_similarity_raw(ha, sa, hb, sb):
         return 0.0
     if sa is None or sb is None or len(sa) != 16 or len(sb) != 16:
         return 0.0
-    dist = _popcount(int.from_bytes(sa, 'big') ^ int.from_bytes(sb, 'big'))
-    sim = max(0.0, math.cos(math.pi * dist / 128.0))
+    sim = _simhash_cosine(int.from_bytes(sa, 'big'), int.from_bytes(sb, 'big'))
     return 0.999 if sim >= 1.0 else sim
+
+
+def _is_sdk_or_stdlib_desc(desc):
+    if not desc or not desc.startswith('L') or not desc.endswith(';'):
+        return False
+    inner = desc[1:-1]
+    return inner.startswith((
+        'java/', 'javax/', 'kotlin/', 'kotlinx/', 'dalvik/',
+        'org/json/', 'org/w3c/', 'org/xml/', 'android/', 'androidx/',
+    ))
+
+
+def _is_obfuscated_class(desc, db_flag):
+    """Return True if a class is R8/ProGuard obfuscated (including root-pkg alphanumeric like La0a;)."""
+    if db_flag:
+        return True
+    if not desc or not desc.startswith('L') or not desc.endswith(';'):
+        return False
+    inner = desc[1:-1]
+    if '/' not in inner and len(inner) <= 6:
+        return True
+    return False
+
+
+def _aggregate_class_simhash(methods_map, min_max_method_insn=5):
+    """Aggregate method 128-bit SimHashes (weighted by insn_count) into a 128-bit int.
+
+    Returns (simhash_int_or_None, total_insn_weight). Returns None for tiny stub
+    classes whose every method has fewer than min_max_method_insn instructions
+    (low-entropy boilerplate opcodes that cannot be meaningfully paired in Pass 2).
+    """
+    if not methods_map:
+        return None, 0
+    total_w = 0
+    max_insn = 0
+    valid = []
+    for _h, insn, sh in methods_map.values():
+        w = max(1, insn)
+        total_w += w
+        if w > max_insn:
+            max_insn = w
+        if sh is not None and len(sh) == 16:
+            valid.append((w, sh))
+    if not valid or max_insn < min_max_method_insn:
+        return None, total_w
+    if len(valid) == 1:
+        return int.from_bytes(valid[0][1], 'big'), total_w
+    acc = [0] * 128
+    for w, sh in valid:
+        for byte_idx, byte_val in enumerate(sh):
+            base = byte_idx << 3
+            s0, s1, s2, s3, s4, s5, s6, s7 = _BYTE_TO_SIGNS[byte_val]
+            acc[base] += w * s0
+            acc[base + 1] += w * s1
+            acc[base + 2] += w * s2
+            acc[base + 3] += w * s3
+            acc[base + 4] += w * s4
+            acc[base + 5] += w * s5
+            acc[base + 6] += w * s6
+            acc[base + 7] += w * s7
+    out = 0
+    for bit in acc:
+        out = (out << 1) | (1 if bit >= 0 else 0)
+    return out, total_w
+
+
+def _simhash_fuzzy_pair(
+    items_a,
+    items_b,
+    min_sim=0.78,
+    min_weight=5,
+    min_exact_weight=3,
+    min_weight_ratio=0.45,
+    weight_slack=4,
+    pre_min_sim=None,
+    refine_fn=None,
+):
+    """Unified 1-to-1 fuzzy pairing engine (128-bit SimHash + greedy max-weight matching).
+
+    Shared by:
+      1. Intra-class method rename / parameter signature change pairing
+      2. R8 obfuscated class 'renamed + modified' pairing
+
+    Args:
+        items_a: dict[key -> (exact_hash, simhash_int, weight)]
+        items_b: dict[key -> (exact_hash, simhash_int, weight)]
+        min_sim: minimum final similarity in [0.0, 1.0] to accept a pair
+        min_weight: minimum max(wa, wb) required for SimHash fuzzy pairing
+        min_exact_weight: minimum max(wa, wb) required for exact_hash pre-pairing
+        min_weight_ratio: minimum min(wa, wb) / max(wa, wb) unless |wa - wb| <= weight_slack
+        weight_slack: absolute weight difference allowed regardless of ratio
+        pre_min_sim: optional SimHash pre-filter threshold before refine_fn
+        refine_fn: optional callable(key_a, key_b, sh_sim) -> float_or_None
+
+    Returns:
+        (matched_pairs, unmatched_a, unmatched_b)
+        where matched_pairs is [(key_a, key_b, final_sim), ...] sorted by key_b.
+    """
+    if not items_a or not items_b:
+        return [], set(items_a), set(items_b)
+
+    used_a = set()
+    used_b = set()
+    matched = []
+
+    # Stage 1: exact_hash 1-to-1 pre-pairing (e.g. pure method rename / proto change)
+    by_exact_a = {}
+    for ka, (ha, _sha, wa) in items_a.items():
+        if ha is not None and wa >= min_exact_weight:
+            by_exact_a.setdefault(ha, []).append(ka)
+    if by_exact_a:
+        by_exact_b = {}
+        for kb, (hb, _shb, wb) in items_b.items():
+            if hb is not None and wb >= min_exact_weight and hb in by_exact_a:
+                by_exact_b.setdefault(hb, []).append(kb)
+        for h in sorted(by_exact_b):
+            la = sorted(by_exact_a[h])
+            lb = sorted(by_exact_b[h])
+            exact_cands = []
+            for ka in la:
+                for kb in lb:
+                    if refine_fn is not None:
+                        sc = refine_fn(ka, kb, 1.0)
+                        if sc is None:
+                            continue
+                    else:
+                        sc = 1.0
+                    same_name = (
+                        isinstance(ka, tuple) and isinstance(kb, tuple)
+                        and len(ka) >= 1 and len(kb) >= 1 and ka[0] == kb[0]
+                    )
+                    exact_cands.append((0 if same_name else 1, -sc, ka, kb, sc))
+            exact_cands.sort()
+            for _prio, _neg, ka, kb, sc in exact_cands:
+                if ka not in used_a and kb not in used_b:
+                    used_a.add(ka)
+                    used_b.add(kb)
+                    matched.append((ka, kb, sc))
+
+    # Stage 2: 128-bit SimHash candidate generation (direct or 16-band x 8-bit LSH)
+    min_side_w = max(1, min(min_weight - weight_slack, int(min_weight * min_weight_ratio)))
+    rem_a = [
+        (ka, sha, wa)
+        for ka, (_ha, sha, wa) in items_a.items()
+        if ka not in used_a and sha is not None and wa >= min_side_w
+    ]
+    rem_b = [
+        (kb, shb, wb)
+        for kb, (_hb, shb, wb) in items_b.items()
+        if kb not in used_b and shb is not None and wb >= min_side_w
+    ]
+
+    if rem_a and rem_b:
+        thresh_pre = min_sim if pre_min_sim is None else pre_min_sim
+        clamped = max(0.0, min(1.0, thresh_pre))
+        max_hamming = int(math.floor(128.0 * math.acos(clamped) / math.pi))
+
+        candidates = []
+        if len(rem_a) * len(rem_b) <= _LSH_DIRECT_PRODUCT:
+            for ka, sha, wa in rem_a:
+                for kb, shb, wb in rem_b:
+                    hi = wa if wa >= wb else wb
+                    lo = wb if wa >= wb else wa
+                    if hi < min_weight:
+                        continue
+                    if hi - lo > weight_slack and lo < hi * min_weight_ratio:
+                        continue
+                    dist = _popcount(sha ^ shb)
+                    if dist > max_hamming:
+                        continue
+                    sh_sim = max(0.0, math.cos(math.pi * dist / 128.0))
+                    if sh_sim < thresh_pre:
+                        continue
+                    score = refine_fn(ka, kb, sh_sim) if refine_fn is not None else sh_sim
+                    if score is not None and score >= min_sim:
+                        candidates.append((score, ka, kb))
+        else:
+            b_info = {kb: (shb, wb) for kb, shb, wb in rem_b}
+            exact_sh_b = {}
+            bands = [{} for _ in range(16)]
+            for kb, shb, _wb in rem_b:
+                eb = exact_sh_b.setdefault(shb, [])
+                if len(eb) < 32:
+                    eb.append(kb)
+                for band in range(16):
+                    key = (shb >> (band * 8)) & 0xFF
+                    bands[band].setdefault(key, []).append(kb)
+
+            for ka, sha, wa in rem_a:
+                cand_keys = set()
+                eb = exact_sh_b.get(sha)
+                if eb:
+                    cand_keys.update(eb)
+                for band in range(16):
+                    bucket = bands[band].get((sha >> (band * 8)) & 0xFF)
+                    if bucket and len(bucket) <= _LSH_MAX_BUCKET:
+                        cand_keys.update(bucket)
+                for kb in cand_keys:
+                    shb, wb = b_info[kb]
+                    hi = wa if wa >= wb else wb
+                    lo = wb if wa >= wb else wa
+                    if hi < min_weight:
+                        continue
+                    if hi - lo > weight_slack and lo < hi * min_weight_ratio:
+                        continue
+                    dist = _popcount(sha ^ shb)
+                    if dist > max_hamming:
+                        continue
+                    sh_sim = max(0.0, math.cos(math.pi * dist / 128.0))
+                    if sh_sim < thresh_pre:
+                        continue
+                    score = refine_fn(ka, kb, sh_sim) if refine_fn is not None else sh_sim
+                    if score is not None and score >= min_sim:
+                        candidates.append((score, ka, kb))
+
+        # Stage 3: deterministic greedy max-weight 1-to-1 assignment
+        candidates.sort(key=lambda x: (-x[0], x[1], x[2]))
+        for score, ka, kb in candidates:
+            if ka not in used_a and kb not in used_b:
+                used_a.add(ka)
+                used_b.add(kb)
+                matched.append((ka, kb, score))
+
+    matched.sort(key=lambda x: x[1])
+    unmatched_a = set(items_a) - used_a
+    unmatched_b = set(items_b) - used_b
+    return matched, unmatched_a, unmatched_b
+
+
+def _diff_method_maps(ma, mb):
+    """Compare two method maps {(name, proto): (exact_body_hash, insn_count, simhash)}.
+
+    Matches identical (name, proto) first, then uses _simhash_fuzzy_pair on unmatched
+    methods to pair renamed or signature-changed methods (e.g. foo(I)V -> foo(IZ)V or a() -> b()).
+
+    Returns (cm_total, matched_mw, total_mw, changed_list, added_list, removed_list):
+      - changed_list: [(name_b, proto_b, name_a, raw_msim, wa, wb, has_both_sim)]
+      - added_list:   [(name_b, proto_b, wb)]
+      - removed_list: [(name_a, proto_a, wa)]
+    """
+    common = set(ma) & set(mb)
+    only_a = set(ma) - common
+    only_b = set(mb) - common
+
+    matched_mw = 0.0
+    total_mw = 0
+    changed_list = []
+    added_list = []
+    removed_list = []
+
+    for mkey in sorted(common):
+        m_name, m_proto = mkey
+        ha, wa, sha = ma[mkey]
+        hb, wb, shb = mb[mkey]
+        w = max(wa, wb)
+        total_mw += w
+        if ha == hb:
+            matched_mw += w
+        else:
+            raw_msim = method_similarity_raw(ha, sha, hb, shb)
+            matched_mw += w * raw_msim
+            changed_list.append((
+                m_name, m_proto, m_name, raw_msim, wa, wb,
+                sha is not None and shb is not None,
+            ))
+
+    n_paired = 0
+    if only_a and only_b:
+        items_a = {
+            mk: (ma[mk][0], _simhash_bytes_to_int(ma[mk][2]), ma[mk][1])
+            for mk in only_a
+        }
+        items_b = {
+            mk: (mb[mk][0], _simhash_bytes_to_int(mb[mk][2]), mb[mk][1])
+            for mk in only_b
+        }
+
+        def _method_refine(ka, kb, sh_sim):
+            na, nb = ka[0], kb[0]
+            if (na in ('<init>', '<clinit>') or nb in ('<init>', '<clinit>')) and na != nb:
+                return None
+            if na != nb and sh_sim < 0.78:
+                return None
+            return sh_sim
+
+        paired, only_a, only_b = _simhash_fuzzy_pair(
+            items_a, items_b,
+            min_sim=0.70,
+            min_weight=5,
+            min_exact_weight=3,
+            min_weight_ratio=0.45,
+            weight_slack=4,
+            pre_min_sim=0.70,
+            refine_fn=_method_refine,
+        )
+        n_paired = len(paired)
+        for ka, kb, _score in paired:
+            ha, wa, sha = ma[ka]
+            hb, wb, shb = mb[kb]
+            w = max(wa, wb)
+            total_mw += w
+            raw_msim = method_similarity_raw(ha, sha, hb, shb)
+            if raw_msim >= 1.0:
+                raw_msim = 0.999
+            matched_mw += w * raw_msim
+            changed_list.append((
+                kb[0], kb[1], ka[0], raw_msim, wa, wb,
+                (ha == hb) or (sha is not None and shb is not None),
+            ))
+
+    for mkey in sorted(only_b):
+        _hb, wb, _shb = mb[mkey]
+        total_mw += wb
+        added_list.append((mkey[0], mkey[1], wb))
+
+    for mkey in sorted(only_a):
+        _ha, wa, _sha = ma[mkey]
+        total_mw += wa
+        removed_list.append((mkey[0], mkey[1], wa))
+
+    changed_list.sort(key=lambda x: (x[0], x[1]))
+    cm_total = len(common) + n_paired + len(added_list) + len(removed_list)
+    return cm_total, matched_mw, total_mw, changed_list, added_list, removed_list
+
+
+def _fuzzy_pair_obfuscated_classes(
+    conn_a, conn_b, classes_a, classes_b,
+    obf_only_a, obf_only_b, has_idx_a, has_idx_b,
+):
+    """Pair R8-obfuscated 'renamed + modified' classes via the shared _simhash_fuzzy_pair engine.
+
+    Aggregates each unmatched obfuscated class's method SimHashes (weighted by insn_count)
+    into a 128-bit class SimHash, and optionally blends string Jaccard when idx_strings_class
+    is available.
+    """
+    a_ids = [classes_a[d][0] for d in obf_only_a]
+    b_ids = [classes_b[d][0] for d in obf_only_b]
+    ma_map = _batch_load_methods(conn_a, a_ids, True)
+    mb_map = _batch_load_methods(conn_b, b_ids, True)
+
+    sa_map = _batch_load_strings(conn_a, a_ids, True) if has_idx_a else {}
+    sb_map = _batch_load_strings(conn_b, b_ids, True) if has_idx_b else {}
+
+    items_a = {}
+    for d in obf_only_a:
+        cid = classes_a[d][0]
+        sh_int, insn_w = _aggregate_class_simhash(ma_map.get(cid))
+        items_a[d] = (None, sh_int, insn_w)
+
+    items_b = {}
+    for d in obf_only_b:
+        cid = classes_b[d][0]
+        sh_int, insn_w = _aggregate_class_simhash(mb_map.get(cid))
+        items_b[d] = (None, sh_int, insn_w)
+
+    def _class_refine(da, db, sh_sim):
+        va = classes_a[da]
+        vb = classes_b[db]
+        # Guard: if both superclasses are known SDK/stdlib types, they must match
+        sup_a, sup_b = va[7], vb[7]
+        if sup_a and sup_b and sup_a != sup_b:
+            if _is_sdk_or_stdlib_desc(sup_a) and _is_sdk_or_stdlib_desc(sup_b):
+                return None
+        # Guard: method count should not diverge wildly on larger classes
+        mc_a, mc_b = va[5], vb[5]
+        hi_mc = mc_a if mc_a >= mc_b else mc_b
+        lo_mc = mc_b if mc_a >= mc_b else mc_a
+        if hi_mc >= 4 and lo_mc < hi_mc * 0.4:
+            return None
+        sa_set = sa_map.get(va[0])
+        sb_set = sb_map.get(vb[0])
+        if sa_set or sb_set:
+            s_a = sa_set or set()
+            s_b = sb_set or set()
+            str_sim = len(s_a & s_b) / len(s_a | s_b)
+            return 0.85 * sh_sim + 0.15 * str_sim
+        return sh_sim
+
+    paired, _unmatched_a, _unmatched_b = _simhash_fuzzy_pair(
+        items_a, items_b,
+        min_sim=0.78,
+        min_weight=12,
+        min_exact_weight=12,
+        min_weight_ratio=0.45,
+        weight_slack=8,
+        pre_min_sim=0.72,
+        refine_fn=_class_refine,
+    )
+    return paired
 
 
 def _has_strings_class_index(conn):
@@ -197,8 +606,8 @@ def _diff_inner_classes(inners_a, inners_b):
       - added_list:    [(name_b, desc_b, vb, is_anon)]
       - removed_list:  [(name_a, desc_a, va, is_anon)]
     """
-    named_a = {d: v for d, v in inners_a.items() if not _is_anonymous_inner(d)}
-    named_b = {d: v for d, v in inners_b.items() if not _is_anonymous_inner(d)}
+    named_a = {_inner_suffix(d): (d, v) for d, v in inners_a.items() if not _is_anonymous_inner(d)}
+    named_b = {_inner_suffix(d): (d, v) for d, v in inners_b.items() if not _is_anonymous_inner(d)}
     anon_a = {d: v for d, v in inners_a.items() if _is_anonymous_inner(d)}
     anon_b = {d: v for d, v in inners_b.items() if _is_anonymous_inner(d)}
 
@@ -208,20 +617,24 @@ def _diff_inner_classes(inners_a, inners_b):
     added_list = []
     removed_list = []
 
-    # 1. Named inner classes: match by exact descriptor
-    for d in sorted(set(named_a) | set(named_b)):
-        va = named_a.get(d)
-        vb = named_b.get(d)
-        if va is not None and vb is not None:
+    # 1. Named inner classes: match by inner suffix (works across renamed outer classes too)
+    for sfx in sorted(set(named_a) | set(named_b)):
+        pa = named_a.get(sfx)
+        pb = named_b.get(sfx)
+        if pa is not None and pb is not None:
+            _da, va = pa
+            db, vb = pb
             if va[2] == vb[2]:
                 ic_unch += 1
                 ic_unch_w += _estimate_inner_weight(vb)
             else:
-                changed_pairs.append((_inner_suffix(d), None, d, va, vb, 0))
-        elif vb is not None:
-            added_list.append((_inner_suffix(d), d, vb, 0))
+                changed_pairs.append((sfx, None, db, va, vb, 0))
+        elif pb is not None:
+            db, vb = pb
+            added_list.append((sfx, db, vb, 0))
         else:
-            removed_list.append((_inner_suffix(d), d, va, 0))
+            da, va = pa
+            removed_list.append((sfx, da, va, 0))
 
     # 2. Anonymous inner classes: Stage 1 exact_hash cancellation (immune to $1->$2 shift)
     if anon_a or anon_b:
@@ -730,15 +1143,23 @@ def build_dex_diff_db(
                     inners_a.get(desc) or {}, inners_b.get(desc) or {}
                 )
                 inners_changed = bool(ic_chg_pairs or ic_added or ic_removed)
-                w = max(1, va[5], vb[5])
-                total_w += w
                 if va[2] == vb[2] and not inners_changed:  # exact_hash match & all inners unchanged
+                    w = max(1, va[5], vb[5])
+                    total_w += w
                     c_unch += 1
                     m_unch += vb[5]
                     matched_w += w
+                elif va[2] != vb[2] and (_is_obfuscated_class(desc, va[4]) or _is_obfuscated_class(desc, vb[4])):
+                    # R8 reuses short obfuscated names (La;, Lb;, La0a;...) across builds;
+                    # do not blindly pair La;(old) with La;(new) when exact_hash differs.
+                    # Release both sides to Stage 1 (fuzzy_hash) & Stage 2 (SimHash fuzzy pairing).
+                    only_a.add(desc)
+                    only_b.add(desc)
                 else:
+                    w = max(1, va[5], vb[5])
+                    total_w += w
                     ic_diff = (ic_total, ic_unch, ic_chg_pairs, ic_added, ic_removed)
-                    changed_pairs.append((desc, va, vb, ic_diff))
+                    changed_pairs.append((desc, None, va, vb, ic_diff))
                     all_changed_a_ids.add(va[0])
                     all_changed_b_ids.add(vb[0])
                     for _nb, _oldn, _db, iva, ivb, _isanon in ic_chg_pairs:
@@ -757,8 +1178,41 @@ def build_dex_diff_db(
                 matched_b = set()
                 for fh, da_list in fa_buckets.items():
                     db_list = fb_buckets.get(fh)
-                    if db_list and len(da_list) == 1 and len(db_list) == 1:
-                        da, db = da_list[0], db_list[0]
+                    if not db_list:
+                        continue
+                    # First pair any identical descriptor with identical fuzzy_hash
+                    same_descs = sorted(set(da_list) & set(db_list))
+                    for d in same_descs:
+                        matched_a.add(d)
+                        matched_b.add(d)
+                        va, vb = classes_a[d], classes_b[d]
+                        ic_diff = _diff_inner_classes(
+                            inners_a.get(d) or {}, inners_b.get(d) or {}
+                        )
+                        w = max(1, va[5], vb[5])
+                        total_w += w
+                        if ic_diff[2] or ic_diff[3] or ic_diff[4]:
+                            changed_pairs.append((d, None, va, vb, ic_diff))
+                            all_changed_a_ids.add(va[0])
+                            all_changed_b_ids.add(vb[0])
+                            for _nb, _oldn, _db, iva, ivb, _isanon in ic_diff[2]:
+                                all_changed_a_ids.add(iva[0])
+                                all_changed_b_ids.add(ivb[0])
+                        else:
+                            c_unch += 1
+                            m_unch += vb[5]
+                            matched_w += w
+                    rem_da = sorted(
+                        (d for d in da_list if d not in matched_a),
+                        key=lambda d: (classes_a[d][5], d),
+                    )
+                    rem_db = sorted(
+                        (d for d in db_list if d not in matched_b),
+                        key=lambda d: (classes_b[d][5], d),
+                    )
+                    n_ren = min(len(rem_da), len(rem_db))
+                    for i in range(n_ren):
+                        da, db = rem_da[i], rem_db[i]
                         matched_a.add(da)
                         matched_b.add(db)
                         va, vb = classes_a[da], classes_b[db]
@@ -770,6 +1224,33 @@ def build_dex_diff_db(
                 only_a -= matched_a
                 only_b -= matched_b
                 renamed_pairs.sort(key=lambda x: x[1])
+
+            # Stage 2: R8 obfuscated 'renamed + modified' class fuzzy pairing via shared SimHash engine
+            if only_a and only_b and has_sim_a and has_sim_b:
+                obf_only_a = sorted(d for d in only_a if _is_obfuscated_class(d, classes_a[d][4]))
+                obf_only_b = sorted(d for d in only_b if _is_obfuscated_class(d, classes_b[d][4]))
+                if obf_only_a and obf_only_b:
+                    fuzzy_cls_pairs = _fuzzy_pair_obfuscated_classes(
+                        conn_a, conn_b, classes_a, classes_b,
+                        obf_only_a, obf_only_b, has_idx_a, has_idx_b,
+                    )
+                    for da, db, _score in fuzzy_cls_pairs:
+                        only_a.discard(da)
+                        only_b.discard(db)
+                        va, vb = classes_a[da], classes_b[db]
+                        ic_diff = _diff_inner_classes(
+                            inners_a.get(da) or {}, inners_b.get(db) or {}
+                        )
+                        w = max(1, va[5], vb[5])
+                        total_w += w
+                        changed_pairs.append((db, None if da == db else da, va, vb, ic_diff))
+                        all_changed_a_ids.add(va[0])
+                        all_changed_b_ids.add(vb[0])
+                        for _nb, _oldn, _db, iva, ivb, _isanon in ic_diff[2]:
+                            all_changed_a_ids.add(iva[0])
+                            all_changed_b_ids.add(ivb[0])
+                    if fuzzy_cls_pairs:
+                        changed_pairs.sort(key=lambda x: x[0])
 
             added_classes = [(d, classes_b[d], len(inners_b.get(d, {}))) for d in sorted(only_b)]
             removed_classes = [(d, classes_a[d], len(inners_a.get(d, {}))) for d in sorted(only_a)]
@@ -791,6 +1272,7 @@ def build_dex_diff_db(
                 'pkg': pkg, 'kind': kind,
                 'status': 'changed' if has_any_change else 'unchanged',
                 'dex_sim': dex_sim, 'res_sim': res_sim,
+                'matched_w': float(matched_w), 'total_w': float(total_w),
                 'c_total': c_total, 'c_unch': c_unch, 'c_chg': c_chg,
                 'c_ren': c_ren, 'c_add': c_add, 'c_rem': c_rem,
                 'm_total': m_unch,  # updated in Pass 2 with changed/added/removed methods
@@ -839,7 +1321,7 @@ def build_dex_diff_db(
             if changed_pairs:
                 ca_ids = []
                 cb_ids = []
-                for _d, va, vb, ic_diff in changed_pairs:
+                for _d, _old_d, va, vb, ic_diff in changed_pairs:
                     ca_ids.append(va[0])
                     cb_ids.append(vb[0])
                     for _nb, _oldn, _db, iva, ivb, _isanon in ic_diff[2]:
@@ -863,8 +1345,10 @@ def build_dex_diff_db(
             pkg_m_chg = plan['m_chg']
             pkg_m_add = plan['m_add']
             pkg_m_rem = plan['m_rem']
+            pkg_matched_w = plan.get('matched_w', 0.0)
+            pkg_total_w = plan.get('total_w', 0.0)
 
-            for desc, va, vb, ic_diff in changed_pairs:
+            for desc, old_desc, va, vb, ic_diff in changed_pairs:
                 cls_id = next_cls_id
                 next_cls_id += 1
                 total_classes_written += 1
@@ -888,59 +1372,40 @@ def build_dex_diff_db(
                 if is_binder:
                     ep_names |= binder_aidl_method_names.get(desc, set())
 
-                all_mkeys = sorted(set(ma) | set(mb))
-                matched_mw = 0.0
-                total_mw = 0
-                cm_chg = 0
-                cm_add = 0
-                cm_rem = 0
+                cm_total, matched_mw, total_mw, m_chg_list, m_add_list, m_rem_list = (
+                    _diff_method_maps(ma, mb)
+                )
+                cm_chg = len(m_chg_list)
+                cm_add = len(m_add_list)
+                cm_rem = len(m_rem_list)
 
-                for mkey in all_mkeys:
-                    m_name, m_proto = mkey
-                    mva = ma.get(mkey)
-                    mvb = mb.get(mkey)
+                for m_name, m_proto, m_name_a, raw_msim, wa, wb, has_both_sim in m_chg_list:
+                    is_ep = 1 if (m_name in ep_names or m_name_a in ep_names) else 0
+                    out_msim = round_similarity(raw_msim) if has_both_sim else None
+                    method_rows.append((
+                        next_meth_id, cls_id, m_name, m_proto, 'changed',
+                        out_msim, wa, wb, is_ep,
+                    ))
+                    next_meth_id += 1
+                    total_methods_written += 1
+
+                for m_name, m_proto, wb in m_add_list:
                     is_ep = 1 if m_name in ep_names else 0
-                    if mva is not None and mvb is not None:
-                        ha, wa, sha = mva
-                        hb, wb, shb = mvb
-                        w = max(wa, wb)
-                        total_mw += w
-                        if ha == hb:
-                            matched_mw += w
-                        else:
-                            cm_chg += 1
-                            raw_msim = method_similarity_raw(ha, sha, hb, shb)
-                            matched_mw += w * raw_msim
-                            out_msim = (
-                                round_similarity(raw_msim)
-                                if (sha is not None and shb is not None) else None
-                            )
-                            method_rows.append((
-                                next_meth_id, cls_id, m_name, m_proto, 'changed',
-                                out_msim, wa, wb, is_ep,
-                            ))
-                            next_meth_id += 1
-                            total_methods_written += 1
-                    elif mvb is not None:
-                        _hb, wb, _shb = mvb
-                        total_mw += wb
-                        cm_add += 1
-                        method_rows.append((
-                            next_meth_id, cls_id, m_name, m_proto, 'added',
-                            0.0, None, wb, is_ep,
-                        ))
-                        next_meth_id += 1
-                        total_methods_written += 1
-                    else:
-                        _ha, wa, _sha = mva
-                        total_mw += wa
-                        cm_rem += 1
-                        method_rows.append((
-                            next_meth_id, cls_id, m_name, m_proto, 'removed',
-                            0.0, wa, None, is_ep,
-                        ))
-                        next_meth_id += 1
-                        total_methods_written += 1
+                    method_rows.append((
+                        next_meth_id, cls_id, m_name, m_proto, 'added',
+                        0.0, None, wb, is_ep,
+                    ))
+                    next_meth_id += 1
+                    total_methods_written += 1
+
+                for m_name, m_proto, wa in m_rem_list:
+                    is_ep = 1 if m_name in ep_names else 0
+                    method_rows.append((
+                        next_meth_id, cls_id, m_name, m_proto, 'removed',
+                        0.0, wa, None, is_ep,
+                    ))
+                    next_meth_id += 1
+                    total_methods_written += 1
 
                 # Field diff (literals + object-reference initializers)
                 all_fnames = sorted(set(fa) | set(fb))
@@ -1061,10 +1526,12 @@ def build_dex_diff_db(
                 if dims:
                     total_dim_w = sum(w for w, _ in dims)
                     cls_sim = round_similarity(sum(w * v for w, v in dims) / total_dim_w)
+                    if cls_sim >= 1.0:
+                        cls_sim = 0.999
                 else:
                     cls_sim = 0.0
 
-                cm_total = len(all_mkeys)
+                pkg_matched_w += max(1, va[5], vb[5]) * cls_sim
                 cf_total = len(all_fnames)
                 pkg_m_total += cm_total
                 pkg_m_chg += cm_chg
@@ -1072,7 +1539,7 @@ def build_dex_diff_db(
                 pkg_m_rem += cm_rem
 
                 class_rows.append((
-                    cls_id, pkg_id, desc, None, rel_a, rel_b, 'changed',
+                    cls_id, pkg_id, desc, old_desc, rel_a, rel_b, 'changed',
                     cls_sim, method_sim_val, field_sim_val, inline_sim_val,
                     string_sim_val, edge_sim_val,
                     obf_b, is_comp, is_binder, cm_total, cm_chg, cm_add, cm_rem,
@@ -1139,9 +1606,13 @@ def build_dex_diff_db(
 
             if plan['status'] == 'changed':
                 total_pkgs_changed += 1
+            pkg_dex_sim = (
+                round_similarity(pkg_matched_w / pkg_total_w)
+                if pkg_total_w > 0 else plan['dex_sim']
+            )
             pkg_rows.append((
                 pkg_id, pkg, plan['kind'], plan['status'],
-                plan['dex_sim'], plan['res_sim'],
+                pkg_dex_sim, plan['res_sim'],
                 plan['c_total'], plan['c_unch'], plan['c_chg'],
                 plan['c_ren'], plan['c_add'], plan['c_rem'],
                 pkg_m_total, pkg_m_chg, pkg_m_add, pkg_m_rem,
@@ -1223,19 +1694,7 @@ def _compute_inline_class_similarity(cid_a, cid_b, methods_a_map, methods_b_map,
     code_matched_w = 0.0
     code_total_w = 0.0
     if ma or mb:
-        matched_mw = 0.0
-        total_mw = 0
-        for mkey in set(ma) | set(mb):
-            mva = ma.get(mkey)
-            mvb = mb.get(mkey)
-            if mva is not None and mvb is not None:
-                w = max(mva[1], mvb[1])
-                total_mw += w
-                matched_mw += w * method_similarity_raw(mva[0], mva[2], mvb[0], mvb[2])
-            elif mvb is not None:
-                total_mw += mvb[1]
-            else:
-                total_mw += mva[1]
+        _cm_t, matched_mw, total_mw, _mc, _ma, _mr = _diff_method_maps(ma, mb)
         code_matched_w += matched_mw
         code_total_w += total_mw
     if fa or fb:
