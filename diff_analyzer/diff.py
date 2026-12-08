@@ -22,6 +22,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -1204,6 +1205,10 @@ class DexDbIndex:
             if cols and cols[0][2] == 'class_id':
                 self._has_strings_class_idx = True
                 break
+        self._has_method_simhash = any(
+            row[1] == 'simhash'
+            for row in self.conn.execute("PRAGMA table_info('methods')")
+        )
 
     def prefetch_strings(self, class_ids):
         """Batch-load class_strings for many class_ids in a single table scan
@@ -1347,10 +1352,16 @@ class DexDbIndex:
         if cached is not None:
             return cached
         mapping = {}
-        for name, proto, exact_body_hash, insn_count in self.conn.execute(
-                'SELECT name, proto, exact_body_hash, insn_count '
-                'FROM methods WHERE class_id = ?', (class_id,)):
-            mapping[f'{name}{proto}'] = (exact_body_hash, max(1, insn_count or 0))
+        if self._has_method_simhash:
+            for name, proto, exact_body_hash, insn_count, simhash in self.conn.execute(
+                    'SELECT name, proto, exact_body_hash, insn_count, simhash '
+                    'FROM methods WHERE class_id = ?', (class_id,)):
+                mapping[f'{name}{proto}'] = (exact_body_hash, max(1, insn_count or 0), simhash)
+        else:
+            for name, proto, exact_body_hash, insn_count in self.conn.execute(
+                    'SELECT name, proto, exact_body_hash, insn_count '
+                    'FROM methods WHERE class_id = ?', (class_id,)):
+                mapping[f'{name}{proto}'] = (exact_body_hash, max(1, insn_count or 0), None)
         self._methods_cache[class_id] = mapping
         return mapping
 
@@ -1398,6 +1409,28 @@ class DexDbIndex:
 _round_similarity = resource_similarity.round_similarity
 
 
+def _popcount(value):
+    return value.bit_count() if hasattr(value, 'bit_count') else bin(value).count('1')
+
+
+def _method_similarity(ha, sa, hb, sb):
+    """Continuous intra-method similarity in [0.0, 1.0].
+
+    Returns 1.0 on exact body hash match; otherwise estimates cosine similarity
+    from 128-bit SimHash (capped at 0.999 when ha != hb). Falls back to 0.0
+    when simhash is absent (older dex_index.db or abstract/native method).
+    """
+    if ha is not None and ha == hb:
+        return 1.0
+    if ha is None or hb is None:
+        return 0.0
+    if sa is None or sb is None or len(sa) != 16 or len(sb) != 16:
+        return 0.0
+    dist = _popcount(int.from_bytes(sa, 'big') ^ int.from_bytes(sb, 'big'))
+    sim = max(0.0, math.cos(math.pi * dist / 128.0))
+    return 0.999 if sim >= 1.0 else sim
+
+
 def _class_similarity(idx_a, idx_b, cls_a, cls_b):
     """Formula B: weighted combination of method insn-weight (0.70),
     class_strings Jaccard (0.15), and call_edges Jaccard (0.15),
@@ -1408,15 +1441,15 @@ def _class_similarity(idx_a, idx_b, cls_a, cls_b):
     ma = idx_a.get_methods_weighted(cls_a['id'])
     mb = idx_b.get_methods_weighted(cls_b['id'])
     if ma or mb:
-        matched_w = 0
+        matched_w = 0.0
         total_w = 0
         for key in set(ma) | set(mb):
-            ha, wa = ma.get(key, (None, 0))
-            hb, wb = mb.get(key, (None, 0))
+            ha, wa, sa = ma.get(key, (None, 0, None))
+            hb, wb, sb = mb.get(key, (None, 0, None))
             w = max(wa, wb)
             total_w += w
-            if ha is not None and ha == hb:
-                matched_w += w
+            if ha is not None and hb is not None:
+                matched_w += w * _method_similarity(ha, sa, hb, sb)
         if total_w > 0:
             dims.append((0.70, matched_w / total_w))
 
@@ -1519,14 +1552,28 @@ def _component_entrypoint_changed(component_type, idx_a, idx_b, comp_a, comp_b, 
 
 
 def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super_pairs):
-    ma = idx_a.get_methods(impl_a['id'])
-    mb = idx_b.get_methods(impl_b['id'])
-    affected = set()
+    """Return {dex_method_key: rounded_similarity_or_None} for changed Binder methods."""
+    ma_w = idx_a.get_methods_weighted(impl_a['id'])
+    mb_w = idx_b.get_methods_weighted(impl_b['id'])
+    ma = {k: v[0] for k, v in ma_w.items()}
+    mb = {k: v[0] for k, v in mb_w.items()}
+    affected = {}
     defined_in_child = set(mb)
+
+    def method_sim_score(wa_map, wb_map, key):
+        va = wa_map.get(key)
+        vb = wb_map.get(key)
+        if va is None or vb is None:
+            return None
+        ha, _wa, sa = va
+        hb, _wb, sb = vb
+        if sa is None or sb is None:
+            return None
+        return _round_similarity(_method_similarity(ha, sa, hb, sb))
 
     for key in _diff_method_keys(ma, mb):
         if not key.startswith(('<init>(', '<clinit>(')):
-            affected.add(key)
+            affected[key] = method_sim_score(ma_w, mb_w, key)
 
     # Enclosing-class propagation: match thin-shell impl methods whose name changed in enclosing.
     if enclosing_pairs:
@@ -1540,20 +1587,22 @@ def _binder_changed_methods(idx_a, idx_b, impl_a, impl_b, enclosing_pairs, super
             for key in mb:
                 if key.startswith(('<init>(', '<clinit>(')):
                     continue
-                if key.split('(', 1)[0] in changed_enclosing_names:
-                    affected.add(key)
+                if key.split('(', 1)[0] in changed_enclosing_names and key not in affected:
+                    affected[key] = None
 
     # Superclass propagation: non-overridden AIDL methods changed in custom superclasses.
     for sa, sb in super_pairs:
-        sma = idx_a.get_methods(sa['id'])
-        smb = idx_b.get_methods(sb['id'])
+        sma_w = idx_a.get_methods_weighted(sa['id'])
+        smb_w = idx_b.get_methods_weighted(sb['id'])
+        sma = {k: v[0] for k, v in sma_w.items()}
+        smb = {k: v[0] for k, v in smb_w.items()}
         for key in _diff_method_keys(sma, smb):
             if key in defined_in_child or key.startswith(('<init>(', '<clinit>(')):
                 continue
             defined_in_child.add(key)
-            affected.add(key)
+            affected[key] = method_sim_score(sma_w, smb_w, key)
 
-    return sorted(affected)
+    return {k: affected[k] for k in sorted(affected)}
 
 
 def load_component_targets(dump):
@@ -2329,13 +2378,30 @@ def merge_services(old, bytecode, baseline, candidate):
         status, _enclosing, _super, _similarity, dex_methods = impl_info(impl)
         if status != 'body_changed' or not dex_methods:
             return []
-        dex_norm = {norm for key in dex_methods
-                    for norm in (dex_method_key_to_norm(key),) if norm}
+        dex_norm = {}
+        if isinstance(dex_methods, dict):
+            items = dex_methods.items()
+        else:
+            items = ((key, None) for key in dex_methods)
+        for key, sim in items:
+            norm = dex_method_key_to_norm(key)
+            if not norm:
+                continue
+            if norm not in dex_norm or (sim is not None and dex_norm[norm] is None):
+                dex_norm[norm] = sim
         if not dex_norm:
             return []
         common = sorted(set(methods_of(aidl_a, service, kind, descriptor))
                         & set(methods_of(aidl_b, service, kind, descriptor)))
-        return [sig for sig in common if aidl_sig_to_norm(sig) in dex_norm]
+        matched = []
+        for sig in common:
+            norm = aidl_sig_to_norm(sig)
+            if norm in dex_norm:
+                obj = {'name': sig}
+                if dex_norm[norm] is not None:
+                    obj['similarity'] = dex_norm[norm]
+                matched.append(obj)
+        return matched
 
     so_hash_cache = {}
 

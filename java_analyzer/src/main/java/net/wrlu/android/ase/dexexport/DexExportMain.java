@@ -50,7 +50,7 @@ import java.util.stream.Stream;
  */
 public final class DexExportMain {
     private static final Logger logger = LoggerFactory.getLogger(DexExportMain.class);
-    private static final int SCHEMA_VERSION = 1;
+    private static final int SCHEMA_VERSION = 2;
     private static final int BATCH_LIMIT = 4000;
     private static final int MIN_INDEXED_STRING_LEN = 6;
 
@@ -114,7 +114,7 @@ public final class DexExportMain {
                             + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)";
             String insertMethodSql =
                     "INSERT INTO methods(id, class_id, name, proto, access_flags, insn_count, "
-                            + "exact_body_hash) VALUES(?,?,?,?,?,?,?)";
+                            + "exact_body_hash, simhash) VALUES(?,?,?,?,?,?,?,?)";
             String insertStringSql =
                     "INSERT INTO class_strings(class_id, str_hash, str_len) VALUES(?,?,?)";
             String insertEdgeSql =
@@ -212,6 +212,7 @@ public final class DexExportMain {
                                     String mKey = DexFingerprint.methodKey(method);
                                     byte[] exactBodySha1 = DexFingerprint.methodBodySha1(method, false);
                                     byte[] fuzzyBodySha1 = DexFingerprint.methodBodySha1(method, true);
+                                    byte[] simhash = DexFingerprint.methodSimHash(method);
                                     exactHashes.put(mKey, DexFingerprint.toHex(exactBodySha1));
                                     fuzzyHashes.put(mKey, DexFingerprint.toHex(fuzzyBodySha1));
                                     methodRows.add(new MethodRow(
@@ -219,7 +220,8 @@ public final class DexExportMain {
                                             DexFingerprint.methodProto(method),
                                             method.getAccessFlags(),
                                             insnCount,
-                                            exactBodySha1));
+                                            exactBodySha1,
+                                            simhash));
                                 }
 
                                 byte[] exactClassHash = DexFingerprint.classBodySha1(desc, exactHashes, false);
@@ -255,6 +257,7 @@ public final class DexExportMain {
                                     psMethod.setInt(5, row.accessFlags);
                                     psMethod.setInt(6, row.insnCount);
                                     psMethod.setBytes(7, row.exactBodyHash);
+                                    psMethod.setBytes(8, row.simhash);
                                     psMethod.addBatch();
                                     if (++methodBatch >= BATCH_LIMIT) {
                                         psMethod.executeBatch();
@@ -407,7 +410,8 @@ public final class DexExportMain {
                     + "proto TEXT NOT NULL, "
                     + "access_flags INTEGER NOT NULL, "
                     + "insn_count INTEGER NOT NULL, "
-                    + "exact_body_hash BLOB NOT NULL)");
+                    + "exact_body_hash BLOB NOT NULL, "
+                    + "simhash BLOB)");
             st.execute("CREATE TABLE class_strings ("
                     + "class_id INTEGER NOT NULL, "
                     + "str_hash BLOB NOT NULL, "
@@ -600,14 +604,16 @@ public final class DexExportMain {
         final int accessFlags;
         final int insnCount;
         final byte[] exactBodyHash;
+        final byte[] simhash;
 
         MethodRow(String name, String proto, int accessFlags, int insnCount,
-                  byte[] exactBodyHash) {
+                  byte[] exactBodyHash, byte[] simhash) {
             this.name = name;
             this.proto = proto;
             this.accessFlags = accessFlags;
             this.insnCount = insnCount;
             this.exactBodyHash = exactBodyHash;
+            this.simhash = simhash;
         }
     }
 }

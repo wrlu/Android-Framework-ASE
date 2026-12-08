@@ -137,7 +137,7 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump>
 # 默认输出 <candidate>/diff.json
 ```
 
-差异报告结构（`schema_version: 4`）、`dex_index.db` 强校验、类/包 DEX 相似度与两层 APK 资源相似度见 [diff_analyzer/README.md](diff_analyzer/README.md)。
+差异报告结构（`schema_version: 4`）、`dex_index.db` 强校验、方法/类/包 DEX 相似度与两层 APK 资源相似度见 [diff_analyzer/README.md](diff_analyzer/README.md)。
 
 ### 动态验证
 

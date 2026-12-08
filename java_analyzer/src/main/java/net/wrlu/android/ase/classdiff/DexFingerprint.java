@@ -31,8 +31,8 @@ import java.util.TreeSet;
 import java.util.regex.Pattern;
 
 /**
- * Shared DEX bytecode normalization and fingerprinting utilities used by both
- * {@link ClassDiffMain} and {@code DexExportMain}.
+ * Shared DEX bytecode normalization and fingerprinting utilities used by
+ * {@code DexExportMain}.
  */
 public final class DexFingerprint {
     private static final Pattern EXT_SYNTH_TYPE =
@@ -230,6 +230,98 @@ public final class DexFingerprint {
     public static byte[] methodBodySha1(Method method, boolean fuzzy) {
         String canonical = methodBodyCanonical(method, fuzzy);
         return sha1Bytes(canonical == null ? "abstract" : canonical);
+    }
+
+    /**
+     * Computes a 128-bit SimHash over normalized instruction unigrams and bigrams
+     * (excluding absolute branch target indices so insertions do not cascade).
+     * Returns {@code null} for abstract/native or empty methods.
+     */
+    public static byte[] methodSimHash(Method method) {
+        MethodImplementation implementation = method.getImplementation();
+        if (implementation == null) {
+            return null;
+        }
+        List<String> tokens = new ArrayList<>();
+        for (Instruction instruction : implementation.getInstructions()) {
+            if (!isNoiseInstruction(instruction)) {
+                tokens.add(simInstructionToken(instruction));
+            }
+        }
+        if (tokens.isEmpty()) {
+            return null;
+        }
+        int[] acc = new int[128];
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            addSimHashFeature(acc, tok);
+            if (i + 1 < tokens.size()) {
+                addSimHashFeature(acc, tok + "\0" + tokens.get(i + 1));
+            }
+        }
+        byte[] out = new byte[16];
+        for (int b = 0; b < 128; b++) {
+            if (acc[b] >= 0) {
+                out[b >>> 3] |= (byte) (1 << (7 - (b & 7)));
+            }
+        }
+        return out;
+    }
+
+    private static String simInstructionToken(Instruction instruction) {
+        StringBuilder sb = new StringBuilder(normalizeOpcode(instruction.getOpcode().name));
+        if (instruction instanceof ReferenceInstruction) {
+            sb.append(' ').append(canonicalReference(
+                    ((ReferenceInstruction) instruction).getReference(), false));
+        }
+        if (instruction instanceof NarrowLiteralInstruction) {
+            int literal = ((NarrowLiteralInstruction) instruction).getNarrowLiteral();
+            if (isResourceId(literal)) {
+                sb.append(" #RES");
+            } else {
+                sb.append(" #").append(literal);
+            }
+        } else if (instruction instanceof WideLiteralInstruction) {
+            sb.append(" #").append(((WideLiteralInstruction) instruction).getWideLiteral());
+        }
+        if (instruction instanceof OffsetInstruction) {
+            sb.append(" @");
+        }
+        if (instruction instanceof SwitchPayload) {
+            TreeSet<Integer> keys = new TreeSet<>();
+            for (SwitchElement element : ((SwitchPayload) instruction).getSwitchElements()) {
+                keys.add(element.getKey());
+            }
+            sb.append(" keys=").append(keys);
+        }
+        if (instruction instanceof ArrayPayload) {
+            sb.append(" values=").append(((ArrayPayload) instruction).getArrayElements());
+        }
+        return sb.toString();
+    }
+
+    private static void addSimHashFeature(int[] acc, String feature) {
+        byte[] bytes = feature.getBytes(StandardCharsets.UTF_8);
+        long h1 = 0xcbf29ce484222325L;
+        long h2 = 0x9e3779b97f4a7c15L;
+        for (byte b : bytes) {
+            long ub = b & 0xffL;
+            h1 ^= ub;
+            h1 *= 0x100000001b3L;
+            h2 ^= ub + 0x9e3779b97f4a7c15L + (h2 << 6) + (h2 >>> 2);
+        }
+        h1 = mix64(h1);
+        h2 = mix64(h2);
+        for (int i = 0; i < 64; i++) {
+            acc[i] += ((h1 >>> (63 - i)) & 1L) != 0 ? 1 : -1;
+            acc[64 + i] += ((h2 >>> (63 - i)) & 1L) != 0 ? 1 : -1;
+        }
+    }
+
+    private static long mix64(long z) {
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
     }
 
     private static String methodBodyCanonical(Method method, boolean fuzzy) {

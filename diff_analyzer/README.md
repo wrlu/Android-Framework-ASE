@@ -200,7 +200,9 @@ apex
       },
       "methods_added": ["..."],
       "methods_removed": ["..."],
-      "methods_changed": ["..."]
+      "methods_changed": [
+        {"name": "android.app.IActivityTaskManager.moveTaskToFront(...):void", "similarity": 0.992}
+      ]
     }
   ]
 }
@@ -210,7 +212,7 @@ apex
 - `newly_accessible` / `newly_blocked`：最终可达性状态集合，包含新增可达、变更可达、移除不可达、变更不可达；不等同于单纯的 `False→True` / `True→False`。
 - `changed`：接口级明细，不再带冗余的 `status` 字段。
 - 已有服务上的接口新增/删除也进入 `changed`，通过 `methods_added` / `methods_removed` 表达；AIDL 签名未变但 `impl` 类方法体发生变化的 Java 接口（纯 `body_changed`）同样进入 `changed`，且不输出 `methods_added` / `methods_removed`。
-- `methods_changed`：Java 接口双侧共有的 AIDL 方法中，自身方法体变化或经 `{impl, enclosing, super}` 调用链可达变更方法的精确子集（格式与 `methods_added` / `methods_removed` 一致，为空时省略）；与类级 `impl.status = "body_changed"` 构成两层信号。
+- `methods_changed`：Java 接口双侧共有的 AIDL 方法中，自身方法体变化或经 `{impl, enclosing, super}` 调用链可达变更方法的精确子集，为对象数组 `[{"name": "...", "similarity": 0.992}]`（`name` 格式与 `methods_added`/`methods_removed` 一致；直接变化的方法在 `dex_index.db` 含 `methods.simhash` 时附带方法级 `similarity`，经 `enclosing` 间接传播或旧版 v1 库时省略 `similarity`；为空时省略整个字段）；与类级 `impl.status = "body_changed"` 构成两层信号。
 - `type`：`java` / `native`；native 条目没有 `impl`。
 - `impl.status`：`body_changed` / `unchanged` / `added` / `removed` / `unresolved`；impl 类被替换时额外输出 `old`；若薄壳内部类（如 `$BinderService` / `$Stub`）本身未变但其外部类变化，输出 `enclosing`；若继承型服务本身未变但自定义父类（最多回溯 2 级，跳过 `Object`/`Binder`/`$Stub`）变化，输出 `super`；`status == "body_changed"` 时额外输出 `similarity`（综合方法指令加权 `0.70` + 字符串 Jaccard `0.15` + 调用边 Jaccard `0.15`，缺项按剩余维度重归一，保留 3 位小数，真实值 `< 1.0` 时不四舍五入至 `1.0`，上限 `0.999`）。
 - Native 接口的 `.so` / `backend` 与 `.so` 二进制哈希变化：
@@ -276,7 +278,8 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
 
 所有相似度结果保留 3 位小数，且**真实值 `< 1.0` 时绝不向上四舍五入至 `1.0`（上限 `0.999`）**；真实值等于 `1.0` 时输出 `1.0`。
 
-- **类级 DEX 相似度（公式 B）**：`0.70 × 方法指令数加权匹配 + 0.15 × 类字符串 Jaccard + 0.15 × 调用边 Jaccard`（按非空维度重归一），输出于 `packages.changed[].components.entrypoint_changed[].similarity`、`changed[].similarity` 与 `binder.changed[].impl.similarity`。
+- **方法级 DEX 相似度**：基于 `dex_index.db` 中 `methods.simhash`（128-bit 归一化指令 unigram + bigram SimHash，不含绝对跳转行号），按 $\max(0, \cos(\pi \cdot d / 128))$ 估算连续相似度（`exact_body_hash` 相等直接为 `1.0`，不等时上限 `0.999`；旧版 v1 库无 `simhash` 时自动退化为 `0/1` 精确匹配）；输出于 `binder.changed[].methods_changed[].similarity`，并直接参与类级相似度加权。
+- **类级 DEX 相似度（公式 B）**：`0.70 × 方法指令数加权相似度 + 0.15 × 类字符串 Jaccard + 0.15 × 调用边 Jaccard`（按非空维度重归一），输出于 `packages.changed[].components.entrypoint_changed[].similarity`、`changed[].similarity` 与 `binder.changed[].impl.similarity`。
 - **包级 DEX 相似度（`packages.changed[].similarity`）**：按类 `method_count` 加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；单侧有 DEX 计 `0.0`，APK 未变但因清单/可达性变更进入 `packages.changed` 且含 DEX 类的包计 `1.0`，纯资源包省略。
 - **包级资源相似度（`packages.changed[].resources_similarity`，`resource_similarity.py`）**：
   - 第一层（零解压）：读取包内全部 APK 的 ZIP Central Directory（排除 `AndroidManifest.xml`、根目录 `classes*.dex`、`META-INF/*`、`lib/*`、`stamp-cert-sha256`），按 `(path, crc, size)` 精确匹配，并对单侧剩余条目按 `(扩展名, size, crc)` 做 1-to-1 混淆抵消；
