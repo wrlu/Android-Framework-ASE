@@ -317,6 +317,20 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
 
 内置索引：`packages(status)`、`packages(dex_similarity)`、`classes(package_id, similarity)`、`classes(desc)`、`classes(status)`、`methods(class_id, similarity)`、`methods(name)`。
 
+### Python 查询工具类（免手写 SQL）
+
+仓库提供零依赖只读封装 [common/dex_db.py](../common/dex_db.py)（`DexDiffDB` 与 `DexIndexDB`），支持直接传 dump 目录或 `.db` 文件路径、自动兼容 Java 类名与 DEX 描述符：
+
+```python
+from common.dex_db import DexDiffDB
+
+with DexDiffDB("<candidate_dump>") as db:
+    pkgs = db.list_packages(status="changed", limit=10)
+    cls = db.get_class_with_methods("com.android.server.healthconnect.HealthConnectServiceImpl")
+    sim = db.get_class_similarity("com.example.UnchangedClass")  # 未出现返回 1.0
+    hot = db.list_methods(only_entrypoints=True, status="changed", max_similarity=0.8, limit=20)
+```
+
 ---
 
 ## 下游使用约定
