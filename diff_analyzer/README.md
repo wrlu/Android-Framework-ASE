@@ -1,13 +1,16 @@
 # diff_analyzer
 
-比较两个已完成分析的 ASE dump，默认同时输出两份产物：
+比较两个已完成分析的 ASE dump，默认同步输出四份分工明确的产物：
 
 ```text
-<candidate>/dex_diff.db    # 全量「包 → 类 → 函数」相似度 SQLite 数据库
-<candidate>/diff.json      # 攻击面结构化差异报告（相似度直接从 dex_diff.db 提取）
+<candidate>/diff.json           # 攻击面结构化差异报告（按契约覆盖所有可能跨进程/跨边界的入口与暴露面）
+<candidate>/dex_diff.db         # 全量「包 → 类 → 函数 / 字段 / 内部类」代码级差异 SQLite 数据库
+<candidate>/resource_diff.db    # 全量 APK 逐文件资源增删改与 XML 相似度 SQLite 数据库
+<candidate>/system_config.diff  # 系统属性 / Settings / Flags / etc 文本与 XML 配置标准 unified diff
 ```
 
-用于回答：新固件新增/删除了哪些包、组件、权限、Binder 接口，哪些实现类方法体发生了变化，以及包/类 DEX 与 APK 资源的量化相似度。
+> [!NOTE]
+> **产物职责契约**：`diff.json` 按约定只表达**攻击面层面**的差异——即所有可能跨进程/跨边界的入口与暴露面（即使并非直接开放给第三方应用，因此同时涵盖导出与非导出全部组件以支持高权限多跳攻击路径分析），包括组件入口回调、Deeplink `BROWSABLE`、`grantUriPermissions`、`@JavascriptInterface` 标签增删与实现变化、权限定义、Java/Native Binder 接口、APEX 模块增删及对应相似度摘要（下游结合 `all_comp.json` / `accessible_comp.json` 消费），不展开非组件/非 Binder 普通类的全量明细；新特性、白名单类、逐文件资源与系统配置等深度检索请直接消费 `dex_diff.db`、`resource_diff.db` 与 `system_config.diff`。
 
 ---
 
@@ -131,7 +134,7 @@ apex
 - `packages.changed[].similarity`：整包 DEX 相似度（按类方法数加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；保留 3 位小数，真实值 `< 1.0` 时不向上四舍五入至 `1.0`，最高为 `0.999`；包无 DEX 类时省略）。
 - `packages.changed[].resources_similarity`：整包资源相似度（两层分析，排除 `AndroidManifest.xml`/`classes*.dex`/`META-INF/*`/`lib/*`；第一层 ZIP Central Directory 精确 CRC 匹配 + `(扩展名, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，解析 `resources.arsc` 二进制表、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件；综合 `0.40 × arsc + 0.60 × files`，缺项按非空维度重归一，真实值 `< 1.0` 上限 `0.999`；无资源条目时省略）。
 - 包内 `components`：`entrypoint_changed` 为对象数组 `{"name": "...", "similarity": 0.873, "methods_changed": [{"name": "onCreate(...):void", "similarity": 0.912}]}`（`methods_changed` 列出变化的框架入口回调及其方法级相似度；新增重写、经 `enclosing` 间接传播或旧版 v1 库省略方法 `similarity`），`changed` 为对象数组 `{"name": "...", "similarity": 0.961}`（仅清单变化的 `changed` 条目省略 `similarity`）；两者在类存在全局变量或内部类变化时额外附带可选的 `fields_added`/`fields_removed`/`fields_changed` 与 `inline_classes_added`/`inline_classes_removed`/`inline_classes_changed`（为空时省略）；其余分类为组件名数组。
-- 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` / `jsb_added` / `jsb_removed` 与 `components` 平级（为空时省略）；其中 `jsb_added` / `jsb_removed` 仅统计 `@android.webkit.JavascriptInterface` 标签的新增与移除（格式 `ClassName.method(args):ret`），与方法体代码 `changed` 完全正交。
+- 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` / `jsb_added` / `jsb_removed` / `jsb_changed` 与 `components` 平级（为空时省略）；其中 `jsb_added` / `jsb_removed` 仅统计 `@android.webkit.JavascriptInterface` 标签的新增与移除（格式 `ClassName.method(args):ret`），`jsb_changed` 为对象数组 `[{"name": "ClassName.method(args):ret", "similarity": 0.912}]`，统计双侧均带 `@JavascriptInterface` 且方法体发生变化的 JSB 方法及其方法级 SimHash 相似度。
 - `added` / `removed` 包不展开组件明细；下游需按包名回查候选/基线的 `all_comp.json`。
 
 #### components 分类
@@ -142,8 +145,10 @@ apex
 | `entrypoint_changed` | 组件框架入口回调（如 `onCreate`/`onNewIntent`/`onStartCommand`/`onBind`/`onReceive`/`query`/`call` 等）直接变化，或经 `method_call_edges` 类内/外部类/自定义基类（2 跳，排除 SDK、`androidx`、`com.google.android.material`）方法级调用链（含折叠 Lambda）传递到变化的辅助方法 |
 | `changed` | 其余非入口方法体变化，或涉及 `newly_accessible` / `no_longer_accessible` 的清单变化（不含已在 `entrypoint_changed` 中的组件；不涉及可达性变化的纯清单属性改动不计入 `changed`） |
 | `newly_exported` / `newly_hidden` | `exported` 变为 true/false |
+| `newly_browsable` / `no_longer_browsable` | 可用且导出的 `android.intent.category.BROWSABLE` 组件新增/失去可从浏览器拉起的暴露态 |
 | `permission_changed` | 组件 `android:permission` 变化 |
 | `provider_permission_changed` | provider 读/写权限变化 |
+| `grant_uri_permissions_changed` | provider `android:grantUriPermissions` 变化 |
 | `newly_accessible` / `no_longer_accessible` | 最终可达性状态变化 |
 | `intent_filter_changed` | intent-filter/action/category/data 变化 |
 | `path_permission_changed` | provider `path_permission` 变化 |

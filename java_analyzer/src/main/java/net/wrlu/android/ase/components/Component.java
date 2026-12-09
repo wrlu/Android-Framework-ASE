@@ -11,6 +11,7 @@ public class Component {
     public String permission;
     public String readPermission;
     public String writePermission;
+    public Boolean grantUriPermissions;
     @SerializedName("path_permission")
     public List<PathPermission> pathPermission;
     public List<String> authorities;

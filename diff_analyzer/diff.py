@@ -533,8 +533,17 @@ def diff_components(dump_a, dump_b, workers, progress_cb=None):
     # component level
     components_added, components_removed = [], []
     export_changed, permission_changed, provider_permission_changed = [], [], []
+    grant_uri_permissions_changed = []
+    browsable_changed = []
     path_permission_changed = []
     accessibility_changed = []
+
+    def is_component_browsable(component):
+        return (
+            component.get('exported') is True
+            and component.get('enabled') is not False
+            and 'android.intent.category.BROWSABLE' in component_categories(component)
+        )
 
     def component_map(data):
         mapping = {}
@@ -569,6 +578,7 @@ def diff_components(dump_a, dump_b, workers, progress_cb=None):
                 'package': package, 'type': component_type, 'name': name,
                 'exported': item_b.get('exported'),
                 'permission': item_b.get('permission'),
+                'browsable': is_component_browsable(item_b),
             })
             continue
         if item_a and not item_b:
@@ -576,6 +586,7 @@ def diff_components(dump_a, dump_b, workers, progress_cb=None):
                 'package': package, 'type': component_type, 'name': name,
                 'exported': item_a.get('exported'),
                 'permission': item_a.get('permission'),
+                'browsable': is_component_browsable(item_a),
             })
             continue
 
@@ -604,6 +615,21 @@ def diff_components(dump_a, dump_b, workers, progress_cb=None):
                     'read': {'from': read_a, 'to': read_b},
                     'write': {'from': write_a, 'to': write_b},
                 })
+            grant_a = item_a.get('grantUriPermissions')
+            grant_b = item_b.get('grantUriPermissions')
+            if grant_a is not None and grant_b is not None and grant_a != grant_b:
+                grant_uri_permissions_changed.append({
+                    'package': package, 'name': name,
+                    'from': grant_a, 'to': grant_b,
+                })
+
+        browsable_a = is_component_browsable(item_a)
+        browsable_b = is_component_browsable(item_b)
+        if browsable_a != browsable_b:
+            browsable_changed.append({
+                'package': package, 'type': component_type, 'name': name,
+                'from': browsable_a, 'to': browsable_b,
+            })
 
         path_a = canonical_path_permissions(item_a)
         path_b = canonical_path_permissions(item_b)
@@ -744,6 +770,8 @@ def diff_components(dump_a, dump_b, workers, progress_cb=None):
             'export_changed': export_changed,
             'permission_changed': permission_changed,
             'provider_permission_changed': provider_permission_changed,
+            'grant_uri_permissions_changed': grant_uri_permissions_changed,
+            'browsable_changed': browsable_changed,
             'accessibility_changed': accessibility_changed,
             'intent_filter_changed': intent_filter_changed,
             'path_permission_changed': path_permission_changed,
@@ -1433,17 +1461,39 @@ class DexDbIndex:
         return edges
 
     def get_all_jsb_methods_by_package(self):
-        """Return {package: set((class_desc, method_name, proto))} for all @JavascriptInterface methods."""
+        """Return {package: {(class_desc, method_name, proto): (exact_body_hash, simhash)}}
+        for all @JavascriptInterface methods.
+        """
         if not self._has_jsb_methods:
             return {}
+        has_sim = any(
+            row[1] == 'simhash' for row in self.conn.execute("PRAGMA table_info('methods')")
+        )
         by_pkg = {}
-        for pkg, desc, name, proto in self.conn.execute(
-                'SELECT ct.package, c.desc, j.name, j.proto '
+        if has_sim:
+            rows = self.conn.execute(
+                'SELECT ct.package, c.desc, j.name, j.proto, m.exact_body_hash, m.simhash '
                 'FROM jsb_methods j '
                 'JOIN classes c ON j.class_id = c.id '
-                'JOIN containers ct ON c.container_id = ct.id'):
-            if pkg:
-                by_pkg.setdefault(pkg, set()).add((desc, name, proto))
+                'JOIN containers ct ON c.container_id = ct.id '
+                'LEFT JOIN methods m ON m.class_id = j.class_id '
+                '  AND m.name = j.name AND m.proto = j.proto'
+            )
+            for pkg, desc, name, proto, h, sh in rows:
+                if pkg:
+                    by_pkg.setdefault(pkg, {})[(desc, name, proto)] = (h, sh)
+        else:
+            rows = self.conn.execute(
+                'SELECT ct.package, c.desc, j.name, j.proto, m.exact_body_hash '
+                'FROM jsb_methods j '
+                'JOIN classes c ON j.class_id = c.id '
+                'JOIN containers ct ON c.container_id = ct.id '
+                'LEFT JOIN methods m ON m.class_id = j.class_id '
+                '  AND m.name = j.name AND m.proto = j.proto'
+            )
+            for pkg, desc, name, proto, h in rows:
+                if pkg:
+                    by_pkg.setdefault(pkg, {})[(desc, name, proto)] = (h, None)
         return by_pkg
 
 
@@ -1994,8 +2044,10 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                 & set(idx_b.all_package_container_ids)
             )
             for pkg_name in sorted((set(jsb_a) | set(jsb_b)) & common_pkgs):
-                sa = jsb_a.get(pkg_name) or set()
-                sb = jsb_b.get(pkg_name) or set()
+                ma = jsb_a.get(pkg_name) or {}
+                mb = jsb_b.get(pkg_name) or {}
+                sa = set(ma)
+                sb = set(mb)
                 added = sorted(
                     f'{_desc_to_raw_name(d)}.{dex_method_key_to_java_sig(f"{n}{p}")}'
                     for d, n, p in (sb - sa)
@@ -2004,8 +2056,23 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                     f'{_desc_to_raw_name(d)}.{dex_method_key_to_java_sig(f"{n}{p}")}'
                     for d, n, p in (sa - sb)
                 )
-                if added or removed:
-                    jsb_changes[pkg_name] = {'added': added, 'removed': removed}
+                changed = []
+                for key in sorted(sa & sb):
+                    ha, sha = ma[key]
+                    hb, shb = mb[key]
+                    if ha is not None and hb is not None and ha != hb:
+                        d, n, p = key
+                        sig = f'{_desc_to_raw_name(d)}.{dex_method_key_to_java_sig(f"{n}{p}")}'
+                        mobj = {'name': sig}
+                        if sha is not None and shb is not None:
+                            raw_sim = dex_diff_db.method_similarity_raw(ha, sha, hb, shb)
+                            mobj['similarity'] = dex_diff_db.round_similarity(raw_sim)
+                        changed.append(mobj)
+                changed.sort(key=lambda x: x['name'])
+                if added or removed or changed:
+                    jsb_changes[pkg_name] = {
+                        'added': added, 'removed': removed, 'changed': changed,
+                    }
     except sqlite3.Error as exc:
         result['error'] = f'dex_index.db query failed: {exc}'
         return result
@@ -2123,7 +2190,7 @@ def merge_components(old, bytecode, baseline, candidate):
         target_map = candidate_targets if status == 'added' else baseline_targets
         for item in old['components'][status]:
             entry = {key: item.get(key) for key in
-                     ('package', 'type', 'name', 'exported', 'permission')}
+                     ('package', 'type', 'name', 'exported', 'permission', 'browsable')}
             if item['name'] in accessibility:
                 entry['accessibility'] = accessibility[item['name']]
             comp_key = (item.get('package'), item.get('type'), item.get('name'))
@@ -2166,6 +2233,12 @@ def merge_components(old, bytecode, baseline, candidate):
     for item in old['components']['provider_permission_changed']:
         changed_entry(item['package'], 'provider', item['name'])['provider_permissions'] = {
             'read': item['read'], 'write': item['write']}
+    for item in old['components'].get('grant_uri_permissions_changed') or []:
+        changed_entry(item['package'], 'provider', item['name'])['grant_uri_permissions'] = {
+            'from': item['from'], 'to': item['to']}
+    for item in old['components'].get('browsable_changed') or []:
+        changed_entry(item['package'], item['type'], item['name'])['browsable'] = {
+            'from': item['from'], 'to': item['to']}
     for item in old['components']['path_permission_changed']:
         changed_entry(item['package'], 'provider', item['name'])['path_permission'] = {
             'added': item['added'], 'removed': item['removed']}
@@ -2235,6 +2308,10 @@ def merge_components(old, bytecode, baseline, candidate):
                     add(name, 'newly_accessible', component['name'])
                 if status == 'removed' and accessibility.get('from') is not None:
                     add(name, 'no_longer_accessible', component['name'])
+                if status == 'added' and component.get('browsable') is True:
+                    add(name, 'newly_browsable', component['name'])
+                if status == 'removed' and component.get('browsable') is True:
+                    add(name, 'no_longer_browsable', component['name'])
         for component in entry.get('changed', []):
             class_info = component.get('class') or {}
             accessibility = component.get('accessibility') or {}
@@ -2272,6 +2349,13 @@ def merge_components(old, bytecode, baseline, candidate):
                 add(name, 'permission_changed', component['name'])
             if 'provider_permissions' in component:
                 add(name, 'provider_permission_changed', component['name'])
+            if 'grant_uri_permissions' in component:
+                add(name, 'grant_uri_permissions_changed', component['name'])
+            browsable = component.get('browsable') or {}
+            if browsable.get('to') is True:
+                add(name, 'newly_browsable', component['name'])
+            if browsable.get('to') is False:
+                add(name, 'no_longer_browsable', component['name'])
             if is_newly_accessible:
                 add(name, 'newly_accessible', component['name'])
             if is_no_longer_accessible:
@@ -2301,16 +2385,19 @@ def merge_components(old, bytecode, baseline, candidate):
             add(pkg_name, 'jsb_added', sig)
         for sig in jdiff.get('removed') or ():
             add(pkg_name, 'jsb_removed', sig)
+        for mobj in jdiff.get('changed') or ():
+            add(pkg_name, 'jsb_changed', mobj)
 
-    object_array_keys = {'entrypoint_changed', 'changed'}
+    object_array_keys = {'entrypoint_changed', 'changed', 'jsb_changed'}
     array_keys = {
         'added', 'removed', 'entrypoint_changed', 'changed', 'newly_exported', 'newly_hidden',
-        'permission_changed', 'provider_permission_changed',
+        'newly_browsable', 'no_longer_browsable',
+        'permission_changed', 'provider_permission_changed', 'grant_uri_permissions_changed',
         'newly_accessible', 'no_longer_accessible',
         'intent_filter_changed', 'path_permission_changed',
         'uses_permissions_added', 'uses_permissions_removed',
         'protected_broadcasts_added', 'protected_broadcasts_removed',
-        'unresolved_classes', 'jsb_added', 'jsb_removed',
+        'unresolved_classes', 'jsb_added', 'jsb_removed', 'jsb_changed',
     }
     pkg_sim_map = (bytecode or {}).get('package_similarity') or {}
     pkg_res_sim_map = (bytecode or {}).get('package_resources_similarity') or {}
@@ -2352,13 +2439,13 @@ def merge_components(old, bytecode, baseline, candidate):
                 detail['resources_similarity'] = pkg_res_sim_map[entry['name']]
             for key in ('uses_permissions_added', 'uses_permissions_removed',
                         'protected_broadcasts_added', 'protected_broadcasts_removed',
-                        'unresolved_classes', 'jsb_added', 'jsb_removed'):
+                        'unresolved_classes', 'jsb_added', 'jsb_removed', 'jsb_changed'):
                 if key in entry:
                     detail[key] = entry[key]
             component_keys = array_keys - {
                 'uses_permissions_added', 'uses_permissions_removed',
                 'protected_broadcasts_added', 'protected_broadcasts_removed',
-                'unresolved_classes', 'jsb_added', 'jsb_removed'}
+                'unresolved_classes', 'jsb_added', 'jsb_removed', 'jsb_changed'}
             detail['components'] = {
                 key: value for key, value in entry.items() if key in component_keys}
             changed_packages.append(detail)

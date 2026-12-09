@@ -203,6 +203,7 @@ public class ManifestParser {
             applyEnabled(c, el);
             c.readPermission = el.getAttribute("android:readPermission");
             c.writePermission = el.getAttribute("android:writePermission");
+            c.grantUriPermissions = "true".equals(el.getAttribute("android:grantUriPermissions"));
             c.authorities = new ArrayList<>();
             String authorities = el.getAttribute("android:authorities");
             if (authorities != null && !authorities.isEmpty()) {

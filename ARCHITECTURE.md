@@ -99,7 +99,7 @@ flowchart TD
 | **静态层** | `native_aidl.txt`、`accessible_native_aidl.txt` | `native_analyzer` | `post_analyzer`、`diff_analyzer`、`ase_shell` | Native AIDL 接口、`.so`、backend、`onTransact` 与还原的方法签名 |
 | **索引层** | `dex_index.db`（SQLite） | `java_analyzer`（`DexExportMain`） | `diff_analyzer` / 全量 Class Diff / SCA / 调用图查询 | 单固件全量 DEX 离线特征库（容器、类、逐方法指纹与指令数、字符串倒排、类级调用边） |
 | **对账层** | `unresolved_accessible_services.txt` | `post_analyzer` | 人工审计 / `runner.py` | 实机可达但未匹配到 Java/Native AIDL 的盲区服务 |
-| **差异层** | `dex_diff.db`（SQLite）、`diff.json`（`schema_version: 5`） | `diff_analyzer` | 下游漏洞扫描器 / 人工审计 | 全量包→类→函数相似度库（`changed_only`，未出现即 `1.0`）与结构化差异报告 |
+| **差异层** | `diff.json`（`schema_version: 5`）、`dex_diff.db`、`resource_diff.db`、`system_config.diff` | `diff_analyzer` | 下游漏洞扫描器 / Agent / 人工审计 | **契约分工**：`diff.json` 专注攻击面差异（所有可能跨进程/跨边界的入口与暴露面，不限于三方应用可达）；`dex_diff.db` 承载全量代码级类/方法/字段/内部类明细；`resource_diff.db` 承载逐文件资源与 XML 差异；`system_config.diff` 承载系统文本/属性/Flag/XML 配置标准 unified diff |
 
 ---
 
@@ -142,6 +142,11 @@ flowchart TD
 ### 4.6 双固件差异与相似度分析：`diff_analyzer`
 纯 Python 实现（`diff.py` + `dex_diff_db.py` + `resource_similarity.py` + `resource_diff_db.py` + `system_config_diff.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db`，每次运行同步原子产出四份互补产物：`<candidate>/dex_diff.db`（全量包→类→函数/字段/内部类相似度库，`changed_only`）、`<candidate>/resource_diff.db`（全量 APK 逐文件资源增删改与 XML 相似度库，`changed_only`）、`<candidate>/system_config.diff`（`getprop`/`settings_*`/`build_flags.json`/`aconfig_flags.pb`/各分区 `etc/` 文本与 XML 配置的标准 unified diff，不含 `selinux`/`init`）以及 `<candidate>/diff.json`（`schema_version: 5`，面向攻击面的结构化差异报告）；同时 `common/dex_db.py` 提供 `DexDiffDB`（含按需从双侧 APK/JAR 抽取变化类明文 `strings_added/removed` 与 `fields` 字面量/初始化器差集的 `inspect_class_plaintext()`）、`DexIndexDB` 与 `ResourceDiffDB` 只读查询封装：
 
+- **差异产物契约分工**：
+  - `diff.json`：**按契约仅承载攻击面差异**（覆盖所有可能跨进程/跨边界的入口与暴露面，即使并非直接开放给第三方应用——包含导出与非导出全部组件以支持高权限多跳攻击路径分析，涵盖组件入口回调、`BROWSABLE` 暴露态、`grantUriPermissions`、`@JavascriptInterface` 标签增删与代码体变更、权限定义、Java/Native Binder 服务与接口变化、APEX 增删及对应相似度摘要；下游结合 `all_comp.json`/`accessible_comp.json` 消费），**不展开**普通非组件/非 Binder 类的全量明细；
+  - `dex_diff.db`：承载全量「包 → 类 → 函数 / 全局变量 / 内部类」代码级差分与相似度，供下游 Agent 深度检索普通业务/白名单/新特性类，并可经 `DexDiffDB.inspect_class_plaintext()` 按需从双侧 APK/JAR 抽取明文差集；
+  - `resource_diff.db`：承载全量 APK 逐文件资源增删改/重命名与 XML 语义相似度；
+  - `system_config.diff`：承载系统属性、Settings、Build/Aconfig Flags 及各分区 `etc/` 文本/XML 配置的标准 unified diff。
 - **Fail-Closed 与 `dex_index.db` 强校验**：双侧 `dex_index.db` 为强依赖，缺失或为空时报错退出（exit 2）且**不可被 `--ignore-missing` 跳过**；对旧库缺失 `idx_strings_class` 的情况通过 `PRAGMA index_list` 自动检测并走单次扫描预取（`prefetch_strings()`）。其他产物缺失默认报错，仅显式 `--ignore-missing` 时标记 `unavailable`。
 - **APK SHA256 运行期剪枝与跨包隔离**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；组件类比对与回填严格按 `(package, className)` 隔离并统一支持 `activity-alias → targetActivity`，避免跨包同名三方/AndroidX 组件类串扰。
 - **类级/包级 DEX 相似度与两层 APK 资源相似度**：

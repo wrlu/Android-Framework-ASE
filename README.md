@@ -51,7 +51,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 | `java_analyzer` | JADX/dexlib2 分析组件权限、Java AIDL，并导出全量 DEX 特征库 `dex_index.db` | [java_analyzer/README.md](java_analyzer/README.md) |
 | `native_analyzer` | 扫描 ELF 二进制，提取 Native AIDL、backend、so、onTransact | [native_analyzer/README.md](native_analyzer/README.md) |
 | `post_analyzer` | 对账实机可达服务与 Java/Native 结果，提取盲区服务 | [post_analyzer/README.md](post_analyzer/README.md) |
-| `diff_analyzer` | 基于 `dex_index.db` 比较两个 dump，输出 `diff.json`（包/组件/权限/Binder/APEX/方法体/DEX 与资源相似度） | [diff_analyzer/README.md](diff_analyzer/README.md) |
+| `diff_analyzer` | 基于 `dex_index.db` 比较两个 dump，按契约分工输出 `diff.json`（攻击面差异：覆盖所有可能跨进程/跨边界的组件、Binder、权限、JSB 与 APEX 变化，不限于三方应用可达）、`dex_diff.db`（全量代码级类/方法/字段/内部类差异）、`resource_diff.db`（逐文件资源与 XML 差异）与 `system_config.diff`（系统属性/Flag/XML 配置 unified diff） | [diff_analyzer/README.md](diff_analyzer/README.md) |
 | `ase_shell` | dump 目录交互式检索 | [ase_shell/README.md](ase_shell/README.md) |
 | `AttackSurfaceExplorer` | 设备端 Binder 探测 + 动态 Java/DEX 脚本验证 | [AttackSurfaceExplorer/README.md](AttackSurfaceExplorer/README.md) |
 
