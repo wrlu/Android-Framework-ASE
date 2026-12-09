@@ -200,30 +200,6 @@ public final class DexFingerprint {
         return sb.append(')').append(ret).toString();
     }
 
-    public static Map<String, String> computeMethodHashes(ClassDef classDef) {
-        return computeMethodHashes(classDef, false);
-    }
-
-    public static Map<String, String> computeMethodHashes(ClassDef classDef, boolean fuzzy) {
-        Map<String, String> hashes = new HashMap<>();
-        for (Method method : classDef.getMethods()) {
-            if (isSynthetic(method.getName())) {
-                continue;
-            }
-            hashes.put(methodKey(method), methodBodyHash(method, fuzzy));
-        }
-        return hashes;
-    }
-
-    public static String classBodyHash(String definingDesc, Map<String, String> methodHashes) {
-        return classBodyHash(definingDesc, methodHashes, false);
-    }
-
-    public static String classBodyHash(String definingDesc, Map<String, String> methodHashes,
-                                       boolean fuzzy) {
-        return sha256(classBodyCanonical(definingDesc, methodHashes, fuzzy));
-    }
-
     public static byte[] classBodySha1(String definingDesc, Map<String, String> methodHashes,
                                        boolean fuzzy) {
         return classBodySha1(definingDesc, methodHashes, Collections.emptyMap(), fuzzy);
@@ -232,11 +208,6 @@ public final class DexFingerprint {
     public static byte[] classBodySha1(String definingDesc, Map<String, String> methodHashes,
                                        Map<String, String> fieldHashes, boolean fuzzy) {
         return sha1Bytes(classBodyCanonical(definingDesc, methodHashes, fieldHashes, fuzzy));
-    }
-
-    private static String classBodyCanonical(String definingDesc, Map<String, String> methodHashes,
-                                             boolean fuzzy) {
-        return classBodyCanonical(definingDesc, methodHashes, Collections.emptyMap(), fuzzy);
     }
 
     private static String classBodyCanonical(String definingDesc, Map<String, String> methodHashes,
@@ -702,15 +673,6 @@ public final class DexFingerprint {
         return sha1Bytes(sb.toString());
     }
 
-    public static String methodBodyHash(Method method) {
-        return methodBodyHash(method, false);
-    }
-
-    public static String methodBodyHash(Method method, boolean fuzzy) {
-        String canonical = methodBodyCanonical(method, fuzzy);
-        return canonical == null ? "abstract" : sha256(canonical);
-    }
-
     public static boolean isExternalSyntheticClass(String desc) {
         return desc != null && desc.contains("$$ExternalSynthetic");
     }
@@ -1169,10 +1131,6 @@ public final class DexFingerprint {
                 || name.startsWith("$r8$")
                 || name.startsWith("-$$Nest$")
                 || name.startsWith("$$Nest$");
-    }
-
-    public static String sha256(String text) {
-        return toHex(digest("SHA-256", text));
     }
 
     public static byte[] sha1Bytes(String text) {
