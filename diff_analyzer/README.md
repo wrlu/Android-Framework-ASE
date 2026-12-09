@@ -131,7 +131,7 @@ apex
 - `packages.changed[].similarity`：整包 DEX 相似度（按类方法数加权，计入 `exact_hash` 精确匹配与 `fuzzy_hash` 1-to-1 R8 重命名抵消；保留 3 位小数，真实值 `< 1.0` 时不向上四舍五入至 `1.0`，最高为 `0.999`；包无 DEX 类时省略）。
 - `packages.changed[].resources_similarity`：整包资源相似度（两层分析，排除 `AndroidManifest.xml`/`classes*.dex`/`META-INF/*`/`lib/*`；第一层 ZIP Central Directory 精确 CRC 匹配 + `(扩展名, size, crc)` 1-to-1 资源路径混淆抵消；第二层仅对 CRC 变化项按需解压，解析 `resources.arsc` 二进制表、`res/**/*.xml`（AXML，归一化 `0x01`/`0x7f` 资源 ID）与 `assets/**` 文本文件；综合 `0.40 × arsc + 0.60 × files`，缺项按非空维度重归一，真实值 `< 1.0` 上限 `0.999`；无资源条目时省略）。
 - 包内 `components`：`entrypoint_changed` 为对象数组 `{"name": "...", "similarity": 0.873, "methods_changed": [{"name": "onCreate(...):void", "similarity": 0.912}]}`（`methods_changed` 列出变化的框架入口回调及其方法级相似度；新增重写、经 `enclosing` 间接传播或旧版 v1 库省略方法 `similarity`），`changed` 为对象数组 `{"name": "...", "similarity": 0.961}`（仅清单变化的 `changed` 条目省略 `similarity`）；两者在类存在全局变量或内部类变化时额外附带可选的 `fields_added`/`fields_removed`/`fields_changed` 与 `inline_classes_added`/`inline_classes_removed`/`inline_classes_changed`（为空时省略）；其余分类为组件名数组。
-- 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` 与 `components` 平级。
+- 包级 `uses_permissions_*` / `protected_broadcasts_*` / `unresolved_classes` / `jsb_added` / `jsb_removed` 与 `components` 平级（为空时省略）；其中 `jsb_added` / `jsb_removed` 仅统计 `@android.webkit.JavascriptInterface` 标签的新增与移除（格式 `ClassName.method(args):ret`），与方法体代码 `changed` 完全正交。
 - `added` / `removed` 包不展开组件明细；下游需按包名回查候选/基线的 `all_comp.json`。
 
 #### components 分类

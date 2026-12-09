@@ -127,6 +127,7 @@ android.app.ILocaleManager.getApplicationLocales(java.lang.String, int):android.
   - `class_strings`：高区分度字符串常量（长度 `>= 6` 且非纯数字）倒排哈希表（含 `idx_strings_class` 与 `idx_strings_hash` 索引）
   - `call_edges`：类级跨类调用边 `(caller_class_id, callee_sym_id)`（排除自环与标准库）
   - `method_call_edges`：方法级类内、内部类→外部类及非标准库父类调用边 `(class_id, caller_key, callee_class, callee_key)`（包含经折叠 Lambda/合成方法触发的调用，供 `diff_analyzer` 反向传播至入口方法）
+  - `jsb_methods`：标注 `@android.webkit.JavascriptInterface` 的方法表 `(class_id, name, proto)`（仅追踪注解标签本身，与方法体代码指纹独立）
 - 指纹引擎（`DexFingerprint`）：过滤 `nop` / 寄存器间 `move*`、归并 DEX 指令宽度变体、归一化合成符号、匿名内部类编号（`$<digits>` → `$#ANON`，消除 `$1 → $2` 平移噪音）与非标准库 R8 短混淆符号、将 Android 资源 ID 归一化为 `#RES`；将所有 `lambda$` / `access$` / `-$$Nest$` / `$$ExternalSynthetic*` 合成方法与 Lambda 类递归折叠进其调用宿主方法的 `exact_body_hash` 与 `simhash`（不单独作为类/方法输出）。
 - Python 查询工具类：[common/dex_db.py](../common/dex_db.py) 中的 `DexIndexDB` 提供免 SQL 查询接口（支持按类名/包/哈希/字符串倒排/调用图检索）：
 

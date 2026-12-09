@@ -128,7 +128,7 @@ flowchart TD
      - 归并 DEX 编码宽度变体（`/range`、`/2addr`、`/lit8`、`/lit16`、`const-string/jumbo`、`goto/*`、`const/*`、`const-wide/*`）；
      - 归一化编译器/R8 合成符号（`$$ExternalSynthetic*`、`lambda$...$N`、`access$N`、`$r8$*`、`-$$Nest$*`）及非标准库的 R8 短混淆类名/方法名/字段名（仅豁免 `java/`、`javax/`、`kotlin/`、`dalvik/` 等标准库）；
      - 将 Android `0x01`/`0x7f` 资源 ID 常量归一化为 `#RES`。
-   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`（`schema_version=3`）、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`、`field_count`）、`methods`（`exact_body_hash`、`insn_count`、`simhash` 16B 128-bit 归一化指令 SimHash）、`fields`（`name`、`type_desc`、`access_flags`、`value_hash` 覆盖字面量、`<clinit>` 跨静态辅助方法与 `<init>` 跨重载去重初始化追踪）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）、`call_edges`（类级）及 `method_call_edges`（类内/外部类/父类方法级调用边，含折叠 Lambda），直接供 `diff_analyzer` 秒级离线查询。
+   - **离线特征表（20B SHA-1 `BLOB`）**：包含 `meta`（`schema_version=3`）、`containers`、`symbols`（调用目标字典）、`classes`（`exact_hash`、`fuzzy_hash`、`string_hash`、`method_count`、`field_count`）、`methods`（`exact_body_hash`、`insn_count`、`simhash` 16B 128-bit 归一化指令 SimHash）、`fields`（`name`、`type_desc`、`access_flags`、`value_hash` 覆盖字面量、`<clinit>` 跨静态辅助方法与 `<init>` 跨重载去重初始化追踪）、`class_strings`（含 `idx_strings_class` 与 `idx_strings_hash` 索引）、`call_edges`（类级）、`method_call_edges`（类内/外部类/父类方法级调用边，含折叠 Lambda）及 `jsb_methods`（`@JavascriptInterface` 注解方法表），直接供 `diff_analyzer` 秒级离线查询。
 
 ### 4.4 Native 静态分析：`native_analyzer`
 零第三方 Python 依赖，扫描各分区与 `apex/`（去重软链接）的 ELF 二进制：

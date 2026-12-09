@@ -101,6 +101,7 @@ public final class DexExportMain {
         long totalStrings = 0;
         long totalEdges = 0;
         long totalMethodEdges = 0;
+        long totalJsbMethods = 0;
         long errorContainers = 0;
         Map<String, Long> symbolIds = new HashMap<>(65536);
 
@@ -136,6 +137,8 @@ public final class DexExportMain {
                     "INSERT INTO call_edges(caller_class_id, callee_sym_id) VALUES(?,?)";
             String insertMethodEdgeSql =
                     "INSERT INTO method_call_edges(class_id, caller_key, callee_class, callee_key) VALUES(?,?,?,?)";
+            String insertJsbSql =
+                    "INSERT INTO jsb_methods(class_id, name, proto) VALUES(?,?,?)";
 
             try (PreparedStatement psContainer = conn.prepareStatement(insertContainerSql);
                  PreparedStatement psSymbol = conn.prepareStatement(insertSymbolSql);
@@ -144,7 +147,8 @@ public final class DexExportMain {
                  PreparedStatement psField = conn.prepareStatement(insertFieldSql);
                  PreparedStatement psString = conn.prepareStatement(insertStringSql);
                  PreparedStatement psEdge = conn.prepareStatement(insertEdgeSql);
-                 PreparedStatement psMethodEdge = conn.prepareStatement(insertMethodEdgeSql)) {
+                 PreparedStatement psMethodEdge = conn.prepareStatement(insertMethodEdgeSql);
+                 PreparedStatement psJsb = conn.prepareStatement(insertJsbSql)) {
 
                 int symbolBatch = 0;
                 int classBatch = 0;
@@ -153,6 +157,7 @@ public final class DexExportMain {
                 int stringBatch = 0;
                 int edgeBatch = 0;
                 int methodEdgeBatch = 0;
+                int jsbBatch = 0;
 
                 for (int idx = 0; idx < containers.size(); idx++) {
                     ContainerSpec spec = containers.get(idx);
@@ -249,6 +254,7 @@ public final class DexExportMain {
                                 Set<String> callees = new HashSet<>();
                                 List<MethodRow> methodRows = new ArrayList<>();
                                 List<String[]> methodCallEdgeRows = new ArrayList<>();
+                                List<String[]> jsbRows = new ArrayList<>();
                                 Set<String> trackableExt = buildTrackableExternalClasses(desc, superDesc);
 
                                 for (Method method : classDef.getMethods()) {
@@ -287,13 +293,17 @@ public final class DexExportMain {
                                             method, containerSynthMethods, containerExtLambdas);
                                     exactHashes.put(mKey, DexFingerprint.toHex(exactBodySha1));
                                     fuzzyHashes.put(mKey, DexFingerprint.toHex(fuzzyBodySha1));
+                                    String proto = DexFingerprint.methodProto(method);
                                     methodRows.add(new MethodRow(
                                             method.getName(),
-                                            DexFingerprint.methodProto(method),
+                                            proto,
                                             method.getAccessFlags(),
                                             insnCount,
                                             exactBodySha1,
                                             simhash));
+                                    if (DexFingerprint.hasJavascriptInterfaceAnnotation(method)) {
+                                        jsbRows.add(new String[]{method.getName(), proto});
+                                    }
                                     List<String[]> mEdges = DexFingerprint.collectMethodCallEdges(
                                             method, desc, trackableExt,
                                             containerSynthMethods, containerExtLambdas);
@@ -412,6 +422,18 @@ public final class DexExportMain {
                                         methodEdgeBatch = 0;
                                     }
                                 }
+
+                                for (String[] jsb : jsbRows) {
+                                    psJsb.setLong(1, classId);
+                                    psJsb.setString(2, jsb[0]);
+                                    psJsb.setString(3, jsb[1]);
+                                    psJsb.addBatch();
+                                    totalJsbMethods++;
+                                    if (++jsbBatch >= BATCH_LIMIT) {
+                                        psJsb.executeBatch();
+                                        jsbBatch = 0;
+                                    }
+                                }
                             }
                         }
                     } catch (Exception e) {
@@ -457,6 +479,10 @@ public final class DexExportMain {
                         psMethodEdge.executeBatch();
                         methodEdgeBatch = 0;
                     }
+                    if (jsbBatch > 0) {
+                        psJsb.executeBatch();
+                        jsbBatch = 0;
+                    }
                     conn.commit();
 
                     if ((idx + 1) % 50 == 0 || idx + 1 == containers.size()) {
@@ -471,7 +497,8 @@ public final class DexExportMain {
             long totalMethods = nextMethodId - 1;
 
             writeMeta(conn, workspace, totalContainers, totalClasses, totalMethods,
-                    totalStrings, totalEdges, totalMethodEdges, symbolIds.size(), errorContainers);
+                    totalStrings, totalEdges, totalMethodEdges, totalJsbMethods,
+                    symbolIds.size(), errorContainers);
             conn.commit();
 
             logger.info("DexExport: creating indexes...");
@@ -550,6 +577,10 @@ public final class DexExportMain {
                     + "caller_key TEXT NOT NULL, "
                     + "callee_class TEXT, "
                     + "callee_key TEXT NOT NULL)");
+            st.execute("CREATE TABLE jsb_methods ("
+                    + "class_id INTEGER NOT NULL, "
+                    + "name TEXT NOT NULL, "
+                    + "proto TEXT NOT NULL)");
         }
     }
 
@@ -566,6 +597,7 @@ public final class DexExportMain {
             st.execute("CREATE INDEX idx_edges_caller ON call_edges(caller_class_id)");
             st.execute("CREATE INDEX idx_edges_callee ON call_edges(callee_sym_id)");
             st.execute("CREATE INDEX idx_mcall_class ON method_call_edges(class_id)");
+            st.execute("CREATE INDEX idx_jsb_class ON jsb_methods(class_id)");
         }
     }
 
@@ -593,7 +625,8 @@ public final class DexExportMain {
 
     private static void writeMeta(Connection conn, Path workspace, long containers,
                                   long classes, long methods, long strings,
-                                  long edges, long methodEdges, long symbols, long errors) throws Exception {
+                                  long edges, long methodEdges, long jsbMethods,
+                                  long symbols, long errors) throws Exception {
         Map<String, String> meta = new HashMap<>();
         meta.put("schema_version", String.valueOf(SCHEMA_VERSION));
         meta.put("hash_algorithm", "sha1_blob");
@@ -605,6 +638,7 @@ public final class DexExportMain {
         meta.put("string_count", String.valueOf(strings));
         meta.put("edge_count", String.valueOf(edges));
         meta.put("method_call_edge_count", String.valueOf(methodEdges));
+        meta.put("jsb_method_count", String.valueOf(jsbMethods));
         meta.put("symbol_count", String.valueOf(symbols));
         meta.put("error_containers", String.valueOf(errors));
 

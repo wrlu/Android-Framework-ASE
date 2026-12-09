@@ -1,5 +1,6 @@
 package net.wrlu.android.ase.classdiff;
 
+import com.android.tools.smali.dexlib2.iface.Annotation;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.ExceptionHandler;
 import com.android.tools.smali.dexlib2.iface.Field;
@@ -255,6 +256,20 @@ public final class DexFingerprint {
             sb.append(line).append('\n');
         }
         return sb.toString();
+    }
+
+    private static final String JS_INTERFACE_ANNOTATION = "Landroid/webkit/JavascriptInterface;";
+
+    public static boolean hasJavascriptInterfaceAnnotation(Method method) {
+        if (method == null) {
+            return false;
+        }
+        for (Annotation ann : method.getAnnotations()) {
+            if (JS_INTERFACE_ANNOTATION.equals(ann.getType())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static boolean isSyntheticField(Field field) {

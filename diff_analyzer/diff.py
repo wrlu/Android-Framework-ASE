@@ -1224,6 +1224,9 @@ class DexDbIndex:
         self._has_method_call_edges = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='method_call_edges'"
         ).fetchone())
+        self._has_jsb_methods = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jsb_methods'"
+        ).fetchone())
 
     def close(self):
         try:
@@ -1426,6 +1429,20 @@ class DexDbIndex:
             edges.setdefault(caller_key, []).append((callee_class, callee_key))
         self._method_edges_cache[class_id] = edges
         return edges
+
+    def get_all_jsb_methods_by_package(self):
+        """Return {package: set((class_desc, method_name, proto))} for all @JavascriptInterface methods."""
+        if not self._has_jsb_methods:
+            return {}
+        by_pkg = {}
+        for pkg, desc, name, proto in self.conn.execute(
+                'SELECT ct.package, c.desc, j.name, j.proto '
+                'FROM jsb_methods j '
+                'JOIN classes c ON j.class_id = c.id '
+                'JOIN containers ct ON c.container_id = ct.id'):
+            if pkg:
+                by_pkg.setdefault(pkg, set()).add((desc, name, proto))
+        return by_pkg
 
 
 def _propagate_changed_methods(idx_a, idx_b, cls_a, cls_b, direct_changed,
@@ -1965,6 +1982,28 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
                     package_similarity[pkg_name] = info['dex_similarity']
                 if info['resources_similarity'] is not None:
                     package_resources_similarity[pkg_name] = info['resources_similarity']
+
+        jsb_changes = {}
+        if idx_a._has_jsb_methods and idx_b._has_jsb_methods:
+            jsb_a = idx_a.get_all_jsb_methods_by_package()
+            jsb_b = idx_b.get_all_jsb_methods_by_package()
+            common_pkgs = (
+                set(idx_a.all_package_container_ids)
+                & set(idx_b.all_package_container_ids)
+            )
+            for pkg_name in sorted((set(jsb_a) | set(jsb_b)) & common_pkgs):
+                sa = jsb_a.get(pkg_name) or set()
+                sb = jsb_b.get(pkg_name) or set()
+                added = sorted(
+                    f'{_desc_to_raw_name(d)}.{dex_method_key_to_java_sig(f"{n}{p}")}'
+                    for d, n, p in (sb - sa)
+                )
+                removed = sorted(
+                    f'{_desc_to_raw_name(d)}.{dex_method_key_to_java_sig(f"{n}{p}")}'
+                    for d, n, p in (sa - sb)
+                )
+                if added or removed:
+                    jsb_changes[pkg_name] = {'added': added, 'removed': removed}
     except sqlite3.Error as exc:
         result['error'] = f'dex_index.db query failed: {exc}'
         return result
@@ -1988,6 +2027,7 @@ def diff_bytecode(baseline, candidate, components_result=None, diff_db=None, pro
         'binder_impl': binder_section,
         'package_similarity': package_similarity,
         'package_resources_similarity': package_resources_similarity,
+        'jsb_changes': jsb_changes,
     }
 
 
@@ -2252,6 +2292,14 @@ def merge_components(old, bytecode, baseline, candidate):
         if package:
             add(package, 'unresolved_classes', item.get('class'))
 
+    for pkg_name, jdiff in ((bytecode or {}).get('jsb_changes') or {}).items():
+        if grouped.get(pkg_name, {}).get('status') in ('added', 'removed'):
+            continue
+        for sig in jdiff.get('added') or ():
+            add(pkg_name, 'jsb_added', sig)
+        for sig in jdiff.get('removed') or ():
+            add(pkg_name, 'jsb_removed', sig)
+
     object_array_keys = {'entrypoint_changed', 'changed'}
     array_keys = {
         'added', 'removed', 'entrypoint_changed', 'changed', 'newly_exported', 'newly_hidden',
@@ -2260,7 +2308,7 @@ def merge_components(old, bytecode, baseline, candidate):
         'intent_filter_changed', 'path_permission_changed',
         'uses_permissions_added', 'uses_permissions_removed',
         'protected_broadcasts_added', 'protected_broadcasts_removed',
-        'unresolved_classes',
+        'unresolved_classes', 'jsb_added', 'jsb_removed',
     }
     pkg_sim_map = (bytecode or {}).get('package_similarity') or {}
     pkg_res_sim_map = (bytecode or {}).get('package_resources_similarity') or {}
@@ -2302,13 +2350,13 @@ def merge_components(old, bytecode, baseline, candidate):
                 detail['resources_similarity'] = pkg_res_sim_map[entry['name']]
             for key in ('uses_permissions_added', 'uses_permissions_removed',
                         'protected_broadcasts_added', 'protected_broadcasts_removed',
-                        'unresolved_classes'):
+                        'unresolved_classes', 'jsb_added', 'jsb_removed'):
                 if key in entry:
                     detail[key] = entry[key]
             component_keys = array_keys - {
                 'uses_permissions_added', 'uses_permissions_removed',
                 'protected_broadcasts_added', 'protected_broadcasts_removed',
-                'unresolved_classes'}
+                'unresolved_classes', 'jsb_added', 'jsb_removed'}
             detail['components'] = {
                 key: value for key, value in entry.items() if key in component_keys}
             changed_packages.append(detail)

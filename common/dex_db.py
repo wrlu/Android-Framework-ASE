@@ -146,6 +146,9 @@ class DexIndexDB(_BaseReadOnlyDB):
         self._has_method_call_edges = bool(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='method_call_edges'"
         ).fetchone())
+        self._has_jsb_methods = bool(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jsb_methods'"
+        ).fetchone())
 
     def _row_to_class(self, row):
         ifaces_raw = row['interfaces'] or ''
@@ -564,6 +567,40 @@ class DexIndexDB(_BaseReadOnlyDB):
                 'caller_key': row['caller_key'],
                 'callee_class': row['callee_class'],
                 'callee_key': row['callee_key'],
+            }
+            for row in rows
+        ]
+
+    def list_jsb_methods(self, package=None, class_name=None, limit=None):
+        """List methods annotated with @android.webkit.JavascriptInterface."""
+        if not self._has_jsb_methods:
+            return []
+        clauses = []
+        params = []
+        if package is not None:
+            clauses.append('ct.package = ?')
+            params.append(package)
+        if class_name is not None:
+            clauses.append('c.desc = ?')
+            params.append(to_dex_desc(class_name))
+        where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
+        rows = self.conn.execute(
+            'SELECT ct.package, ct.rel_path, c.desc, j.name, j.proto '
+            'FROM jsb_methods j '
+            'JOIN classes c ON j.class_id = c.id '
+            'JOIN containers ct ON c.container_id = ct.id '
+            f'{where} ORDER BY ct.package, c.desc, j.name{_limit_sql(limit)}',
+            params,
+        )
+        return [
+            {
+                'package': row['package'],
+                'container': row['rel_path'],
+                'class_desc': row['desc'],
+                'class_name': dex_desc_to_java(row['desc']),
+                'name': row['name'],
+                'proto': row['proto'],
+                'signature': format_method_sig(row['name'], row['proto']),
             }
             for row in rows
         ]
