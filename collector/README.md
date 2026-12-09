@@ -98,7 +98,7 @@ Row: 2 service=SurfaceFlingerAIDL, accessible=1
 ## 相关文档
 
 - [ASE 主 README](../README.md)
-- [AttackSurfaceExplorer（设备端探针与动态验证）](../AttackSurfaceExplorer/README.md)
+- [AttackSurfaceExplorer（设备端只读 Binder 探针）](../AttackSurfaceExplorer/README.md)
 - [java_analyzer](../java_analyzer/README.md)
 - [native_analyzer](../native_analyzer/README.md)
 - [post_analyzer](../post_analyzer/README.md)

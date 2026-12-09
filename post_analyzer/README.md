@@ -67,7 +67,7 @@ Accessible services (ASE):  220
 - Descriptor 为空的匿名服务；
 - 实现在未扫描系统 App / APEX 中。
 
-它们是安全研究员进行人工逆向和动态验证的高价值目标，可配合 [AttackSurfaceExplorer](../AttackSurfaceExplorer/README.md) 的 `runner.py` 做进一步验证。
+它们是安全研究员进行人工逆向与深度审计的高价值目标。
 
 ---
 

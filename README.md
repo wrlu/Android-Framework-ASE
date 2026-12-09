@@ -1,6 +1,6 @@
 # Android Framework Attack Surface Explorer (ASE)
 
-Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 → 盲区对齐 → 动态验证」完整链路。
+Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 → 盲区对齐 → 双固件差异分析」完整链路。
 
 ---
 
@@ -30,15 +30,15 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
         ┌────────▼────────┐                 ┌────────▼────────┐
         │ AttackSurface   │                 │ diff_analyzer   │
         │ Explorer        │                 │ 双 dump 差异    │
-        │ 动态 PoC        │                 │                 │
+        │ Binder 探针     │                 │                 │
         └─────────────────┘                 └─────────────────┘
 
         ase_shell：对分析与差异结果做交互式检索
 ```
 
 - **静态链路**：`collector` → `java_analyzer` / `native_analyzer` → `post_analyzer`
+- **实机探针**：`AttackSurfaceExplorer`（仅保留只读 `BinderProber`；原动态加载代码执行功能已废弃并移除）
 - **差异分析**：对两个已完成分析的 dump 运行 `diff_analyzer`
-- **动态验证**：用 `AttackSurfaceExplorer` 的 `runner.py` 对盲区/高危接口做实测
 - **交互检索**：用 `ase_shell` 按包、服务、AIDL 查询 dump
 
 ---
@@ -53,7 +53,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 | `post_analyzer` | 对账实机可达服务与 Java/Native 结果，提取盲区服务 | [post_analyzer/README.md](post_analyzer/README.md) |
 | `diff_analyzer` | 基于 `dex_index.db` 比较两个 dump，按契约分工输出 `diff.json`（攻击面差异：覆盖所有可能跨进程/跨边界的组件、Binder、权限、JSB 与 APEX 变化，不限于三方应用可达）、`dex_diff.db`（全量代码级类/方法/字段/内部类差异）、`resource_diff.db`（逐文件资源与 XML 差异）与 `system_config.diff`（系统属性/Flag/XML 配置 unified diff） | [diff_analyzer/README.md](diff_analyzer/README.md) |
 | `ase_shell` | dump 目录交互式检索 | [ase_shell/README.md](ase_shell/README.md) |
-| `AttackSurfaceExplorer` | 设备端 Binder 探测 + 动态 Java/DEX 脚本验证 | [AttackSurfaceExplorer/README.md](AttackSurfaceExplorer/README.md) |
+| `AttackSurfaceExplorer` | 设备端只读 Binder 可达性探针（原动态加载代码执行功能已废弃并移除） | [AttackSurfaceExplorer/README.md](AttackSurfaceExplorer/README.md) |
 
 ---
 
@@ -139,14 +139,9 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump>
 
 差异报告结构（`schema_version: 5`）、`dex_index.db` 强校验、方法/类/包 DEX 相似度与两层 APK 资源相似度见 [diff_analyzer/README.md](diff_analyzer/README.md)。
 
-### 动态验证
+### 设备端探针
 
-```bash
-python3 AttackSurfaceExplorer/runner.py \
-  AttackSurfaceExplorer/sample_scripts/TestServiceProbe.java -a "activity"
-```
-
-探针查询、脚本契约接口、执行限制见 [AttackSurfaceExplorer/README.md](AttackSurfaceExplorer/README.md)。
+`AttackSurfaceExplorer` 仅提供只读 `BinderProber` 服务可达性探测（由 `collector` 自动构建安装并查询）；原动态加载代码执行（`runner.py` / `ScriptExecutionService`）已废弃并移除。探针查询方式见 [AttackSurfaceExplorer/README.md](AttackSurfaceExplorer/README.md)。
 
 ---
 
@@ -160,9 +155,9 @@ python3 AttackSurfaceExplorer/runner.py \
 ├── java_analyzer/            # 组件权限 + Java AIDL + DEX 特征库导出
 ├── native_analyzer/          # Native AIDL 扫描
 ├── post_analyzer/            # 盲区服务对账
-├── diff_analyzer/            # 双 dump 差异与相似度分析（DEX / 资源）
+├── diff_analyzer/            # 双 dump 差异与相似度分析（DEX / 资源 / 系统配置）
 ├── ase_shell/                # dump 交互式检索
-└── AttackSurfaceExplorer/    # 设备端探针与动态验证
+└── AttackSurfaceExplorer/    # 设备端只读 Binder 探针
 ```
 
 ---

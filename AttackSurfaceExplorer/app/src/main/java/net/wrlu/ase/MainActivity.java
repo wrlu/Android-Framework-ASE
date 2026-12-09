@@ -9,11 +9,6 @@ import net.wrlu.ase.databinding.ActivityMainBinding;
 
 public class MainActivity extends AppCompatActivity {
 
-    // Used to load the 'ase' library on application startup.
-    static {
-        System.loadLibrary("ase");
-    }
-
     private ActivityMainBinding binding;
 
     @Override
@@ -23,14 +18,9 @@ public class MainActivity extends AppCompatActivity {
         binding = ActivityMainBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
 
-        // Example of a call to a native method
         TextView tv = binding.sampleText;
-        tv.setText(stringFromJNI());
+        tv.setText("AttackSurfaceExplorer (ASE)\n\n"
+                + "Binder 服务可达性探针（只读）\n"
+                + "通过 content://net.wrlu.ase.probe/binder_service 供 collector 探测系统 Binder 服务对普通应用的可达性。");
     }
-
-    /**
-     * A native method that is implemented by the 'ase' native library,
-     * which is packaged with this application.
-     */
-    public native String stringFromJNI();
 }

@@ -2,13 +2,13 @@
 
 ## 1. 系统定位与核心目标
 
-**Android Framework Attack Surface Explorer (ASE)** 是一套面向 Android 固件与系统框架的攻击面测绘、跨版本增量差异分析与动态验证工具链，覆盖：
+**Android Framework Attack Surface Explorer (ASE)** 是一套面向 Android 固件与系统框架的攻击面测绘与跨版本增量差异分析工具链，覆盖：
 
 1. **固件采集与实机可达性测绘**：在**不要求设备 root** 的前提下，拉取 APK、APEX、各分区原生二进制、SELinux 与权限元数据，并结合设备端普通沙箱探针获取真实的低权限服务可达性基准；
 2. **Java / Native 双栈静态分析**：分别解析应用组件权限、Java AIDL 实现与 Native ELF Binder 服务端；
 3. **盲区对账**：将实机可达服务与静态分析结果求差集，暴露未匹配到标准 AIDL 的高价值盲区服务；
 4. **双固件增量差异与相似度分析**：对比两个 ASE dump 的包、组件、权限、Binder 接口、APEX 模块，基于 `dex_index.db` 离线完成 DEX 方法体级指纹、调用图传播与类/包级相似度量化，并结合两层 APK 资源相似度分析区分代码变动与资源变动；
-5. **动态 PoC 验证与交互检索**：在隔离进程中快速编译执行 Java/DEX 验证脚本，并提供类 gdb 风格的本地 dump 交互检索工具。
+5. **本地交互检索**：提供类 gdb 风格的本地 dump 交互检索工具（原 `AttackSurfaceExplorer` 动态加载代码执行功能已废弃并移除）。
 
 ---
 
@@ -39,9 +39,8 @@ flowchart TD
         PostAn["post_analyzer"]
     end
 
-    subgraph Phase4["Phase 4: 增量差异 / 动态验证 / 检索"]
+    subgraph Phase4["Phase 4: 增量差异 / 交互检索"]
         DiffAn["diff_analyzer\n(diff.py + resource_similarity.py)"]
-        Runner["AttackSurfaceExplorer/runner.py\n(:runner 隔离进程)"]
         Shell["ase_shell/ase_shell.py"]
     end
 
@@ -63,10 +62,6 @@ flowchart TD
     StaticOut --> DiffAn
     DiffAn --> DiffOut
 
-    PostOut -.->|高价值目标| Runner
-    StaticOut -.-> Runner
-    Runner -->|动态 DEX + HiddenApiBypass| Device
-
     Raw --> Shell
     StaticOut --> Shell
 ```
@@ -78,7 +73,7 @@ flowchart TD
 | **全量采集与分析** | `./run.sh <workspace>` | `collector` → `java_analyzer` → `native_analyzer` → `post_analyzer` → `--dex-export` | 新设备/新固件首次建档 |
 | **离线重分析** | `./run.sh <workspace> --analyze-only` | `java_analyzer` → `native_analyzer` → `post_analyzer` | 无需设备，分析器升级后重跑 |
 | **双固件差异分析** | `python3 diff_analyzer/diff.py <base> <cand>` | `dex_index.db` 强校验 → 静态 diff → SQLite 类/方法/包相似度 → 两层资源相似度 → `diff.json` | 月度补丁/跨版本攻击面增量审计 |
-| **动态验证 & 交互检索** | `AttackSurfaceExplorer/runner.py`、`ase_shell/ase_shell.py` | 本地秒级编译 DEX 推送执行 / 本地 REPL 查询 | 盲区服务实测、包与服务快速检索 |
+| **交互检索** | `ase_shell/ase_shell.py` | 本地 REPL 查询 | 包、组件与服务快速检索 |
 
 ---
 
@@ -98,7 +93,7 @@ flowchart TD
 | **静态层** | `service_aidl.txt`、`accessible_service_aidl.txt` | `java_analyzer` | `native_analyzer`、`post_analyzer`、`diff_analyzer`、`ase_shell` | Java AIDL 接口、实现类（raw class name）与方法签名 |
 | **静态层** | `native_aidl.txt`、`accessible_native_aidl.txt` | `native_analyzer` | `post_analyzer`、`diff_analyzer`、`ase_shell` | Native AIDL 接口、`.so`、backend、`onTransact` 与还原的方法签名 |
 | **索引层** | `dex_index.db`（SQLite） | `java_analyzer`（`DexExportMain`） | `diff_analyzer` / 全量 Class Diff / SCA / 调用图查询 | 单固件全量 DEX 离线特征库（容器、类、逐方法指纹与指令数、字符串倒排、类级调用边） |
-| **对账层** | `unresolved_accessible_services.txt` | `post_analyzer` | 人工审计 / `runner.py` | 实机可达但未匹配到 Java/Native AIDL 的盲区服务 |
+| **对账层** | `unresolved_accessible_services.txt` | `post_analyzer` | 人工审计 / 下游 Agent | 实机可达但未匹配到 Java/Native AIDL 的盲区服务 |
 | **差异层** | `diff.json`（`schema_version: 5`）、`dex_diff.db`、`resource_diff.db`、`system_config.diff` | `diff_analyzer` | 下游漏洞扫描器 / Agent / 人工审计 | **契约分工**：`diff.json` 专注攻击面差异（所有可能跨进程/跨边界的入口与暴露面，不限于三方应用可达）；`dex_diff.db` 承载全量代码级类/方法/字段/内部类明细；`resource_diff.db` 承载逐文件资源与 XML 差异；`system_config.diff` 承载系统文本/属性/Flag/XML 配置标准 unified diff |
 
 ---
@@ -162,12 +157,9 @@ flowchart TD
   4. `binder`：`added`/`removed`、`newly_accessible`/`newly_blocked`（最终可达/不可达集合）置于 `changed` 之前；`changed` 统一收敛接口增删改及纯 `body_changed` Java 服务，支持薄壳内部类 `enclosing` 回退、自定义父类 2 跳 `super` 回退以及基于 `method_call_edges` 的类内/外部类/父类方法级调用图反向传播，通过 `impl.status` + `impl.similarity`（类级）+ `methods_changed`（精确到 `service_aidl.txt` 原始签名的接口方法级变化）形成分层信号；Native 接口同步记录 `so`/`backend` 变化与同路径二进制 `so_changed` SHA-256 变更；
   5. `apex`：仅输出新增/删除模块（含无依赖 protobuf varint 解析的 `version`、去重嵌套目录后的确定性 `digest` 与文件列表）。
 
-### 4.7 设备端探针与动态验证：`AttackSurfaceExplorer`
+### 4.7 设备端探针：`AttackSurfaceExplorer`
 - **BinderProber & DataProvider**：以普通 `untrusted_app` 身份反射调用 `ServiceManager.getService(name)` 仅检查 `IBinder` 存活性（不触发业务事务，避免系统服务异常），通过 `content://net.wrlu.ase.probe/binder_service` 导出。`DataProvider` 校验 `Binder.getCallingUid()`，仅允许本应用、`system(1000)`、`shell(2000)`、`root(0)` 访问。
-- **动态脚本框架（`runner.py` + `ScriptExecutionService`）**：
-  - 主机端自动调用 `javac` + `d8` 将实现 `AseScript` 的 `.java` 编译为 DEX 并推送设备；
-  - 设备端 `ScriptExecutionService` 声明 `android.permission.DUMP`（仅 shell/root 可启动，阻断三方应用触发），运行在独立 `:runner` 前台服务进程实现崩溃隔离，且 `HiddenApiBypass` 仅在该进程启用；
-  - 动态 DEX 加载前设 `setReadOnly()`，结合 `run_id` 防陈旧结果，输出路径限定在应用目录与 `/data/local/tmp/`，执行结果经 `DataProvider` 以 JSON 回传。
+- **动态脚本执行（已废弃并移除）**：原 `runner.py`、`ScriptExecutionService`（`:runner` 进程）、`AseScript`、`ScriptResultHandler` 及 `AseApplication` 已正式废弃并从仓库中完全移除。
 
 ### 4.8 交互式检索：`ase_shell`
 - 类 gdb 风格的命令行 REPL（支持 `-c` 非交互执行、命令注册装饰器 `@command`、Tab 补全与 readline 历史、Ctrl+C 安全退出）。
@@ -180,8 +172,8 @@ flowchart TD
 
 | 维度 | 设计策略 |
 |---|---|
-| **按需构建（Zero Binary Tracking）** | 仓库不提交 `app-release.apk` 与 `analyzer-1.0.0-all.jar`；`collector`、`runner.py`、`analyzer.sh` 均在产物缺失或源码更新时自动触发 Gradle 构建 |
-| **安全与权限边界** | 设备端不要求 root；`DataProvider` 校验调用方 UID；`ScriptExecutionService` 受 `DUMP` 权限保护、`:runner` 进程隔离、动态 DEX 只读、`result_file` 路径白名单；`ase_shell` 词法路径隔离 |
+| **按需构建（Zero Binary Tracking）** | 仓库不提交 `app-release.apk` 与 `analyzer-1.0.0-all.jar`；`collector` 与 `analyzer.sh` 均在产物缺失或源码更新时自动触发 Gradle 构建 |
+| **安全与权限边界** | 设备端不要求 root；`DataProvider` 校验调用方 UID；`ase_shell` 词法路径隔离 |
 | **降噪与量化信号** | `diff_analyzer` 结合指令编码归一化、合成符号归一化、资源 ID 归一化、R8 短混淆符号归一化消除伪变化；按 `(package, className)` 隔离跨包组件类；提供类/包 DEX 相似度与两层资源相似度，并用 `body_changed` + `methods_changed`/`entrypoint_changed` 精准分层 |
 | **容错与降级** | 非 root `adb pull` 失败容错与详细报错；探针不可用时降级为纯静态分析；`c++filt` 缺失时告警跳过签名还原；`diff_analyzer` 对 `dex_index.db` 强制校验，其他产物默认 Fail-Closed 并支持 `--ignore-missing` 显式降级 |
 
@@ -189,6 +181,6 @@ flowchart TD
 
 ## 6. 技术栈与外部依赖
 
-- **Python 3.9+**：`collector`、`native_analyzer`、`post_analyzer`、`diff_analyzer`、`ase_shell`、`runner.py`（均无第三方 Python 包依赖，仅使用标准库）
-- **Java 21+ / Gradle 8.5+**：`java_analyzer`（JADX + `smali-dexlib2` + Gson）、`AttackSurfaceExplorer`（Android SDK 37 + `HiddenApiBypass`）
+- **Python 3.9+**：`collector`、`native_analyzer`、`post_analyzer`、`diff_analyzer`、`ase_shell`（均无第三方 Python 包依赖，仅使用标准库）
+- **Java 21+ / Gradle 8.5+**：`java_analyzer`（JADX + `smali-dexlib2` + Gson）、`AttackSurfaceExplorer`（Android SDK 37 + `HiddenApiBypass` 供 `BinderProber` 反射调用 `ServiceManager`）
 - **系统工具**：`adb`（设备交互）、`c++filt` / `llvm-cxxfilt`（可选，Native C++ 方法签名 demangle）
