@@ -474,11 +474,40 @@ def _arsc_similarity(arsc_a, arsc_b):
     return matched / len(all_keys)
 
 
-def _files_similarity(entries_a, entries_b):
+def _classify_resource_kind(name):
+    ext = os.path.splitext(name)[1].lower()
+    if name == 'resources.arsc':
+        return 'arsc'
+    if ext == '.xml':
+        return 'xml'
+    if name.startswith('assets/'):
+        return 'asset_text' if ext in _TEXT_ASSET_EXTS else 'asset_bin'
+    if name.startswith('res/'):
+        return 'res_bin'
+    return 'other'
+
+
+def _files_diff(entries_a, entries_b):
+    """Compare resource file entries between baseline & candidate.
+
+    Returns (files_sim_raw_or_None, total_files, unchanged_count, changed_records)
+    where changed_records is a list of:
+      (path, old_path_or_None, kind, status, similarity_or_None, size_a, size_b)
+    """
     if not entries_a and not entries_b:
-        return None
-    if not entries_a or not entries_b:
-        return 0.0
+        return None, 0, 0, []
+    if not entries_a:
+        recs = [
+            (name, None, _classify_resource_kind(name), 'added', 0.0, None, entries_b[name][2])
+            for name in sorted(entries_b)
+        ]
+        return 0.0, len(recs), 0, recs
+    if not entries_b:
+        recs = [
+            (name, None, _classify_resource_kind(name), 'removed', 0.0, entries_a[name][2], None)
+            for name in sorted(entries_a)
+        ]
+        return 0.0, len(recs), 0, recs
 
     common = set(entries_a) & set(entries_b)
     only_a = set(entries_a) - common
@@ -486,22 +515,28 @@ def _files_similarity(entries_a, entries_b):
 
     matched_w = 0.0
     total_w = 0.0
+    unchanged_cnt = 0
+    records = []
 
     # Batch-open ZIPs only if Layer 2 semantic comparison is actually needed
     semantic_pairs = []
-    for name in common:
+    for name in sorted(common):
         path_a, crc_a, size_a = entries_a[name]
         path_b, crc_b, size_b = entries_b[name]
         w = math.log1p(max(size_a, size_b, 1))
         total_w += w
         if crc_a == crc_b and size_a == size_b:
             matched_w += w
+            unchanged_cnt += 1
         else:
             ext = os.path.splitext(name)[1].lower()
+            kind = _classify_resource_kind(name)
             if max(size_a, size_b) <= _MAX_SEMANTIC_BYTES and (
                 ext == '.xml' or (name.startswith('assets/') and ext in _TEXT_ASSET_EXTS)
             ):
-                semantic_pairs.append((name, ext, path_a, path_b, w))
+                semantic_pairs.append((name, ext, kind, path_a, path_b, size_a, size_b, w))
+            else:
+                records.append((name, None, kind, 'changed', 0.0, size_a, size_b))
 
     if semantic_pairs:
         zip_cache = {}
@@ -513,17 +548,22 @@ def _files_similarity(entries_a, entries_b):
                     zip_cache[apk_path] = zf
                 return zf.read(member)
 
-            for name, ext, path_a, path_b, w in semantic_pairs:
+            for name, ext, kind, path_a, path_b, size_a, size_b, w in semantic_pairs:
                 try:
                     raw_a = read_cached(path_a, name)
                     raw_b = read_cached(path_b, name)
                 except (OSError, KeyError, zipfile.BadZipFile):
+                    records.append((name, None, kind, 'changed', 0.0, size_a, size_b))
                     continue
                 if ext == '.xml':
                     sim = _xml_entry_similarity(raw_a, raw_b)
                 else:
                     sim = _text_line_similarity(raw_a, raw_b)
                 matched_w += w * sim
+                out_sim = round_similarity(sim)
+                if out_sim >= 1.0:
+                    out_sim = 0.999
+                records.append((name, None, kind, 'changed', out_sim, size_a, size_b))
         finally:
             for zf in zip_cache.values():
                 try:
@@ -534,12 +574,12 @@ def _files_similarity(entries_a, entries_b):
     # Layer 1: AAPT2/R8 resource path obfuscation 1-to-1 cancellation on (ext, size, crc)
     if only_a and only_b:
         buckets_a = {}
-        for name in only_a:
+        for name in sorted(only_a):
             _pa, crc, size = entries_a[name]
             ext = os.path.splitext(name)[1].lower()
             buckets_a.setdefault((ext, size, crc), []).append(name)
         buckets_b = {}
-        for name in only_b:
+        for name in sorted(only_b):
             _pb, crc, size = entries_b[name]
             ext = os.path.splitext(name)[1].lower()
             buckets_b.setdefault((ext, size, crc), []).append(name)
@@ -553,48 +593,76 @@ def _files_similarity(entries_a, entries_b):
             size = key[1]
             w = math.log1p(max(size, 1))
             for i in range(pair_count):
-                matched_a.add(list_a[i])
-                matched_b.add(list_b[i])
+                na, nb = list_a[i], list_b[i]
+                matched_a.add(na)
+                matched_b.add(nb)
                 matched_w += w
                 total_w += w
+                records.append((nb, na, _classify_resource_kind(nb), 'renamed', 1.0, size, size))
         only_a -= matched_a
         only_b -= matched_b
 
-    for name in only_a:
-        total_w += math.log1p(max(entries_a[name][2], 1))
-    for name in only_b:
-        total_w += math.log1p(max(entries_b[name][2], 1))
+    for name in sorted(only_a):
+        sz = entries_a[name][2]
+        total_w += math.log1p(max(sz, 1))
+        records.append((name, None, _classify_resource_kind(name), 'removed', 0.0, sz, None))
+    for name in sorted(only_b):
+        sz = entries_b[name][2]
+        total_w += math.log1p(max(sz, 1))
+        records.append((name, None, _classify_resource_kind(name), 'added', 0.0, None, sz))
 
-    return matched_w / total_w if total_w > 0 else 1.0
+    records.sort(key=lambda r: (r[3], r[0]))
+    files_sim = matched_w / total_w if total_w > 0 else 1.0
+    total_files = unchanged_cnt + len(records)
+    return files_sim, total_files, unchanged_cnt, records
 
 
-def compute_package_resources_similarity(apks_a, apks_b):
-    """Compute two-layer resources similarity for one package.
+def compute_package_resources_diff(apks_a, apks_b):
+    """Compute two-layer resources similarity + per-file diff details for one package.
 
-    Args:
-        apks_a: list of APK Path objects on baseline side
-        apks_b: list of APK Path objects on candidate side
-
-    Returns:
-        float in [0.0, 1.0] rounded to 3 decimals (never rounding < 1.0 up to 1.0),
-        or None if neither side has any resource entries.
+    Returns dict:
+      {
+        'similarity': float_or_None,
+        'arsc_similarity': float_or_None,
+        'files_similarity': float_or_None,
+        'files_total': int,
+        'files_unchanged': int,
+        'files': [(path, old_path, kind, status, similarity, size_a, size_b), ...],
+      }
     """
     entries_a, arsc_a = _collect_package_zip_entries(apks_a)
     entries_b, arsc_b = _collect_package_zip_entries(apks_b)
 
     dims = []
-    arsc_sim = _arsc_similarity(arsc_a, arsc_b)
-    if arsc_sim is not None:
-        dims.append((_ARSC_WEIGHT, arsc_sim))
+    arsc_sim_raw = _arsc_similarity(arsc_a, arsc_b)
+    arsc_sim = round_similarity(arsc_sim_raw) if arsc_sim_raw is not None else None
+    if arsc_sim_raw is not None:
+        dims.append((_ARSC_WEIGHT, arsc_sim_raw))
 
-    files_sim = _files_similarity(entries_a, entries_b)
-    if files_sim is not None:
-        dims.append((_FILES_WEIGHT, files_sim))
+    files_sim_raw, files_total, files_unchanged, file_records = _files_diff(entries_a, entries_b)
+    files_sim = round_similarity(files_sim_raw) if files_sim_raw is not None else None
+    if files_sim_raw is not None:
+        dims.append((_FILES_WEIGHT, files_sim_raw))
 
     if not dims:
-        return None
-    total_w = sum(w for w, _ in dims)
-    return round_similarity(sum(w * v for w, v in dims) / total_w)
+        sim = None
+    else:
+        total_w = sum(w for w, _ in dims)
+        sim = round_similarity(sum(w * v for w, v in dims) / total_w)
+
+    return {
+        'similarity': sim,
+        'arsc_similarity': arsc_sim,
+        'files_similarity': files_sim,
+        'files_total': files_total,
+        'files_unchanged': files_unchanged,
+        'files': file_records,
+    }
+
+
+def compute_package_resources_similarity(apks_a, apks_b):
+    """Compute two-layer resources similarity for one package."""
+    return compute_package_resources_diff(apks_a, apks_b)['similarity']
 
 
 def has_package_resources(apks):

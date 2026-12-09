@@ -140,7 +140,7 @@ flowchart TD
 读取 `accessible_services.txt`、`accessible_service_aidl.txt`、`accessible_native_aidl.txt` 执行差集对账，输出实机可达但静态未还原出 AIDL 的盲区服务（标记 `no_aidl_matched` 或 `empty_descriptor`），并在终端打印覆盖率汇总。
 
 ### 4.6 双固件差异与相似度分析：`diff_analyzer`
-纯 Python 实现（`diff.py` + `dex_diff_db.py` + `resource_similarity.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db`，先全量计算并原子写入 `<candidate>/dex_diff.db`（包→类→函数三级表，变更剪枝模式下未出现的类/函数即表示未变、相似度 `1.0`），再从 `dex_diff.db` 提取相似度汇总写入 `<candidate>/diff.json`（`schema_version: 5`）：
+纯 Python 实现（`diff.py` + `dex_diff_db.py` + `resource_similarity.py` + `resource_diff_db.py` + `system_config_diff.py`），直接通过标准库 `sqlite3` 读取双侧 `dex_index.db`，每次运行同步原子产出四份互补产物：`<candidate>/dex_diff.db`（全量包→类→函数/字段/内部类相似度库，`changed_only`）、`<candidate>/resource_diff.db`（全量 APK 逐文件资源增删改与 XML 相似度库，`changed_only`）、`<candidate>/system_config.diff`（`getprop`/`settings_*`/`build_flags.json`/`aconfig_flags.pb`/各分区 `etc/` 文本与 XML 配置的标准 unified diff，不含 `selinux`/`init`）以及 `<candidate>/diff.json`（`schema_version: 5`，面向攻击面的结构化差异报告）；同时 `common/dex_db.py` 提供 `DexDiffDB`（含按需从双侧 APK/JAR 抽取变化类明文 `strings_added/removed` 与 `fields` 字面量/初始化器差集的 `inspect_class_plaintext()`）、`DexIndexDB` 与 `ResourceDiffDB` 只读查询封装：
 
 - **Fail-Closed 与 `dex_index.db` 强校验**：双侧 `dex_index.db` 为强依赖，缺失或为空时报错退出（exit 2）且**不可被 `--ignore-missing` 跳过**；对旧库缺失 `idx_strings_class` 的情况通过 `PRAGMA index_list` 自动检测并走单次扫描预取（`prefetch_strings()`）。其他产物缺失默认报错，仅显式 `--ignore-missing` 时标记 `unavailable`。
 - **APK SHA256 运行期剪枝与跨包隔离**：多线程计算 APK SHA256 仅用于跳过未变包的字节码检测，不写入最终报告；组件类比对与回填严格按 `(package, className)` 隔离并统一支持 `activity-alias → targetActivity`，避免跨包同名三方/AndroidX 组件类串扰。

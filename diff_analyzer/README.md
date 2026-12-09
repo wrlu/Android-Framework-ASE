@@ -325,17 +325,39 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
 
 ### Python 查询工具类（免手写 SQL）
 
-仓库提供零依赖只读封装 [common/dex_db.py](../common/dex_db.py)（`DexDiffDB` 与 `DexIndexDB`），支持直接传 dump 目录或 `.db` 文件路径、自动兼容 Java 类名与 DEX 描述符：
+仓库提供零依赖只读封装 [common/dex_db.py](../common/dex_db.py)（`DexDiffDB`、`DexIndexDB` 与 `ResourceDiffDB`），支持直接传 dump 目录或 `.db` 文件路径、自动兼容 Java 类名与 DEX 描述符：
 
 ```python
-from common.dex_db import DexDiffDB
+from common.dex_db import DexDiffDB, ResourceDiffDB
 
 with DexDiffDB("<candidate_dump>") as db:
     pkgs = db.list_packages(status="changed", limit=10)
     cls = db.get_class_with_methods("com.android.server.healthconnect.HealthConnectServiceImpl")
     sim = db.get_class_similarity("com.example.UnchangedClass")  # 未出现返回 1.0
     hot = db.list_methods(only_entrypoints=True, status="changed", max_similarity=0.8, limit=20)
+    # 按需直接从双侧 APK/JAR 抽取变化类的明文字符串增删与字段字面量/初始化器差集
+    pt = db.inspect_class_plaintext("com.android.server.notification.NotificationListenerStats")
+
+with ResourceDiffDB("<candidate_dump>") as rdb:
+    xmls = rdb.list_files(package="com.android.settings", kind="xml", status="changed", limit=20)
 ```
+
+---
+
+## 资源逐文件差异库（`resource_diff.db`）
+
+每次运行 `diff.py` 同步原子生成 `<candidate>/resource_diff.db`（`schema_version = 1`，`storage_mode = changed_only`）：
+- `packages`：全量 APK 包级 `resources_similarity`、`arsc_similarity`、`files_similarity` 与增删改/重命名文件计数；
+- `resource_files`：精确到具体资源文件的 `added` / `removed` / `changed` / `renamed` 明细（`kind` 区分 `xml` / `asset_text` / `asset_bin` / `res_bin` / `other`，`xml` 与文本 `assets` 记录 AXML/文本语义相似度 `similarity`；未出现即未变 `1.0`）。
+
+---
+
+## 系统文本与配置统一差分（`system_config.diff`）
+
+每次运行 `diff.py` 同步原子生成 `<candidate>/system_config.diff`（标准 unified diff 格式，含 `diff --git` 头与 3 行上下文，可直接用 `diffstat` / IDE / Agent 原生阅读；也可独立运行 `python3 diff_analyzer/system_config_diff.py <baseline> <candidate>`），汇总所有已采集的文本/配置类差异（排除 `selinux/` 与 `init/`）：
+- `getprop.txt`、`settings_global.txt` / `settings_secure.txt` / `settings_system.txt`；
+- `build_flags.txt`（从各分区 `etc/build_flags.json` 归一化为排序 `KEY=VAL`）与 `aconfig_flags.txt`（纯 Python 解析各分区 `etc/aconfig_flags.pb` 展开为 `package.name=ENABLED|DISABLED`）；
+- 各分区 `etc/` 下文本/XML/JSON/conf 配置（覆盖 `permissions`、`sysconfig`、`default-permissions`、`compatconfig`、`aconfig` 等）。
 
 ---
 

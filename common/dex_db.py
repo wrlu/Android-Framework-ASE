@@ -22,7 +22,9 @@ Example:
 """
 
 import hashlib
+import json
 import sqlite3
+import subprocess
 from pathlib import Path
 
 _DEX_PRIMITIVES = {
@@ -1128,3 +1130,165 @@ class DexDiffDB(_BaseReadOnlyDB):
         cls['inline_classes'] = self.list_inline_classes(
             class_id_or_name=cls['id'], limit=inline_limit)
         return cls
+
+    # ---- On-demand plaintext diff (strings & field values from APK/JAR) ----
+
+    def _resolve_analyzer_jar(self, analyzer_jar=None):
+        if analyzer_jar is not None:
+            p = Path(analyzer_jar).expanduser().resolve()
+            if p.is_file():
+                return p
+            raise FileNotFoundError(f'analyzer JAR not found: {p}')
+        repo_root = Path(__file__).resolve().parent.parent
+        p = repo_root / 'java_analyzer' / 'build' / 'libs' / 'analyzer-1.0.0-all.jar'
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f'analyzer JAR not found: {p} (build java_analyzer first)')
+
+    def inspect_classes_plaintext(self, class_names, package=None,
+                                  baseline_dir=None, candidate_dir=None,
+                                  analyzer_jar=None):
+        """Extract plaintext strings_added/removed and fields added/removed/changed
+        values directly from baseline & candidate APK/JARs for a batch of classes.
+
+        Returns {input_name: inspect_dict_or_None}.
+        """
+        names = list(class_names)
+        if not names:
+            return {}
+        meta_map = self.meta()
+        base_root = Path(baseline_dir) if baseline_dir else Path(meta_map.get('baseline_dir', ''))
+        cand_root = Path(candidate_dir) if candidate_dir else Path(meta_map.get('candidate_dir', ''))
+        hits = self.get_classes_batch(names, package=package, include_unchanged=False)
+
+        req_names = []
+        payload = []
+        for n in names:
+            cls = hits.get(n)
+            if cls is None:
+                continue
+            desc_b = cls['desc'] if cls['status'] != 'removed' else None
+            desc_a = (
+                cls['old_desc'] or cls['desc']
+                if cls['status'] != 'added' else None
+            )
+            ca = str(base_root / cls['container_a']) if cls.get('container_a') else None
+            cb = str(cand_root / cls['container_b']) if cls.get('container_b') else None
+            req_names.append(n)
+            payload.append({
+                'container_a': ca,
+                'desc_a': desc_a,
+                'container_b': cb,
+                'desc_b': desc_b,
+            })
+
+        out = {n: None for n in names}
+        if not payload:
+            return out
+
+        jar = self._resolve_analyzer_jar(analyzer_jar)
+        proc = subprocess.run(
+            ['java', '-cp', str(jar),
+             'net.wrlu.android.ase.dexexport.DexClassInspectMain', '--batch'],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f'DexClassInspectMain failed (rc={proc.returncode}): {proc.stderr.strip()}'
+            )
+        parsed = json.loads(proc.stdout)
+        for n, item in zip(req_names, parsed):
+            if isinstance(item, dict):
+                item['java_name'] = dex_desc_to_java(item.get('desc') or '')
+                if item.get('old_desc'):
+                    item['old_java_name'] = dex_desc_to_java(item['old_desc'])
+            out[n] = item
+        return out
+
+    def inspect_class_plaintext(self, class_name, package=None,
+                                baseline_dir=None, candidate_dir=None,
+                                analyzer_jar=None):
+        """Extract plaintext strings_added/removed and field value changes for one class."""
+        res = self.inspect_classes_plaintext(
+            [class_name], package=package,
+            baseline_dir=baseline_dir, candidate_dir=candidate_dir,
+            analyzer_jar=analyzer_jar,
+        )
+        return res.get(class_name)
+
+
+class ResourceDiffDB(_BaseReadOnlyDB):
+    """High-level read-only query interface over <candidate>/resource_diff.db."""
+
+    def __init__(self, path_or_workspace):
+        super().__init__(_resolve_db_path(path_or_workspace, 'resource_diff.db'))
+
+    def get_package(self, name):
+        row = self.conn.execute(
+            'SELECT * FROM packages WHERE name = ?', (name,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_packages(self, status=None, max_similarity=None,
+                      order_by='resources_similarity', descending=False, limit=None):
+        clauses = []
+        params = []
+        if status is not None:
+            clauses.append('status = ?')
+            params.append(status)
+        if max_similarity is not None:
+            clauses.append('resources_similarity IS NOT NULL AND resources_similarity <= ?')
+            params.append(float(max_similarity))
+        allowed = {
+            'resources_similarity': 'resources_similarity',
+            'arsc_similarity': 'arsc_similarity',
+            'files_similarity': 'files_similarity',
+            'name': 'name',
+            'files_changed': 'files_changed',
+        }
+        col = allowed.get(order_by, 'resources_similarity')
+        direction = 'DESC' if descending else 'ASC'
+        where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
+        sql = (
+            f'SELECT * FROM packages {where} '
+            f'ORDER BY {col} IS NULL, {col} {direction}, name ASC{_limit_sql(limit)}'
+        )
+        return [dict(row) for row in self.conn.execute(sql, params)]
+
+    def list_files(self, package=None, status=None, kind=None, path_prefix=None,
+                   max_similarity=None, order_by='similarity',
+                   descending=False, limit=None):
+        clauses = []
+        params = []
+        if package is not None:
+            clauses.append('p.name = ?')
+            params.append(package)
+        if status is not None:
+            clauses.append('f.status = ?')
+            params.append(status)
+        if kind is not None:
+            clauses.append('f.kind = ?')
+            params.append(kind)
+        if path_prefix is not None:
+            clauses.append('f.path LIKE ?')
+            params.append(path_prefix + '%')
+        if max_similarity is not None:
+            clauses.append('f.similarity IS NOT NULL AND f.similarity <= ?')
+            params.append(float(max_similarity))
+        allowed = {
+            'similarity': 'f.similarity',
+            'path': 'f.path',
+            'size_b': 'f.size_b',
+        }
+        col = allowed.get(order_by, 'f.similarity')
+        direction = 'DESC' if descending else 'ASC'
+        where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
+        sql = (
+            'SELECT f.*, p.name AS package '
+            'FROM resource_files f JOIN packages p ON f.package_id = p.id '
+            f'{where} ORDER BY {col} IS NULL, {col} {direction}, f.path ASC{_limit_sql(limit)}'
+        )
+        return [dict(row) for row in self.conn.execute(sql, params)]

@@ -62,7 +62,6 @@ public final class DexExportMain {
     // invoke-custom / const-method-handle / const-method-type (0xfa-0xff), which
     // Opcodes.getDefault() (API 20) misaligns on VarHandle/MethodHandle methods.
     private static final Opcodes DEX_OPCODES = Opcodes.forApi(35);
-    private static final Pattern ROOT_DEX_ENTRY = Pattern.compile("classes\\d*\\.dex");
 
     public static void main(String[] args) throws Exception {
         if (args.length < 1) {
@@ -774,44 +773,56 @@ public final class DexExportMain {
         }
     }
 
-    private static List<NamedDexEntry> loadContainerDexEntries(Path containerPath, String relPath)
+    private static final Pattern ROOT_DEX_ENTRY = Pattern.compile("classes\\d*\\.dex(?:/\\d+)?");
+
+    static List<NamedDexEntry> loadContainerDexEntries(Path containerPath, String relPath)
             throws IOException {
         List<NamedDexEntry> result = new ArrayList<>();
-        try (ZipFile zipFile = new ZipFile(containerPath.toFile())) {
-            List<ZipEntry> rootDexes = new ArrayList<>();
-            Enumeration<? extends ZipEntry> entries = zipFile.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry ze = entries.nextElement();
-                if (!ze.isDirectory() && ROOT_DEX_ENTRY.matcher(ze.getName()).matches()) {
-                    rootDexes.add(ze);
-                }
-            }
-            rootDexes.sort(Comparator.comparing(ZipEntry::getName));
-            for (ZipEntry ze : rootDexes) {
-                try (InputStream is = zipFile.getInputStream(ze)) {
-                    byte[] data = is.readAllBytes();
-                    result.add(new NamedDexEntry(ze.getName(), new DexBackedDexFile(DEX_OPCODES, data)));
-                } catch (Exception e) {
-                    logger.warn("DexExport: failed to parse {}!{}: {}", relPath, ze.getName(), e.getMessage());
-                }
-            }
-            return result;
-        } catch (ZipException notAZip) {
+        try {
             MultiDexContainer<? extends DexBackedDexFile> container =
                     DexFileFactory.loadDexContainer(containerPath.toFile(), DEX_OPCODES);
             List<String> entryNames = new ArrayList<>(container.getDexEntryNames());
             Collections.sort(entryNames);
             for (String name : entryNames) {
-                MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry = container.getEntry(name);
-                if (entry != null) {
-                    result.add(new NamedDexEntry(name, entry.getDexFile()));
+                if (!ROOT_DEX_ENTRY.matcher(name).matches()) {
+                    continue;
+                }
+                try {
+                    MultiDexContainer.DexEntry<? extends DexBackedDexFile> entry = container.getEntry(name);
+                    if (entry != null) {
+                        result.add(new NamedDexEntry(name, entry.getDexFile()));
+                    }
+                } catch (Exception e) {
+                    logger.warn("DexExport: failed to parse {}!{}: {}", relPath, name, e.getMessage());
                 }
             }
             return result;
+        } catch (Exception containerErr) {
+            // Fallback for APKs containing malformed decoy .dex files in assets/ that crash ZipDexContainer
+            try (ZipFile zipFile = new ZipFile(containerPath.toFile())) {
+                List<ZipEntry> rootDexes = new ArrayList<>();
+                Enumeration<? extends ZipEntry> entries = zipFile.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry ze = entries.nextElement();
+                    if (!ze.isDirectory() && ROOT_DEX_ENTRY.matcher(ze.getName()).matches()) {
+                        rootDexes.add(ze);
+                    }
+                }
+                rootDexes.sort(Comparator.comparing(ZipEntry::getName));
+                for (ZipEntry ze : rootDexes) {
+                    try (InputStream is = zipFile.getInputStream(ze)) {
+                        result.add(new NamedDexEntry(ze.getName(),
+                                new DexBackedDexFile(DEX_OPCODES, is.readAllBytes())));
+                    } catch (Exception e) {
+                        logger.warn("DexExport: failed to parse {}!{}: {}", relPath, ze.getName(), e.getMessage());
+                    }
+                }
+                return result;
+            }
         }
     }
 
-    private static final class NamedDexEntry {
+    static final class NamedDexEntry {
         final String entryName;
         final DexBackedDexFile dexFile;
 

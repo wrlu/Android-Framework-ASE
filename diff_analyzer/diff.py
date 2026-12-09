@@ -36,13 +36,15 @@ if _REPO_ROOT not in sys.path:
 from common.progress import show_progress
 
 try:
-    from . import dex_diff_db, resource_similarity
+    from . import dex_diff_db, resource_diff_db, resource_similarity, system_config_diff
 except ImportError:
     _SELF_DIR = str(Path(__file__).resolve().parent)
     if _SELF_DIR not in sys.path:
         sys.path.insert(0, _SELF_DIR)
     import dex_diff_db
+    import resource_diff_db
     import resource_similarity
+    import system_config_diff
 
 SKIP_NAMES = {'.DS_Store'}
 
@@ -2372,9 +2374,9 @@ def merge_components(old, bytecode, baseline, candidate):
 
 def compute_all_resources_similarity(components_result, baseline, candidate, workers,
                                      progress_cb=None):
-    """Compute two-layer resources_similarity for all packages before building dex_diff.db.
+    """Compute two-layer resources_similarity & per-file resource diffs for all packages.
 
-    Returns (resources_sim_map, apk_only_packages).
+    Returns (resources_sim_map, apk_only_packages, pkg_resource_diffs).
     """
     apks_a = collect_apks(baseline)
     apks_b = collect_apks(candidate)
@@ -2398,13 +2400,31 @@ def compute_all_resources_similarity(components_result, baseline, candidate, wor
         paths_b = list((apks_b.get(pkg) or {}).values())
         if not paths_a and not paths_b:
             return None
-        if not paths_a or not paths_b:
-            return 0.0 if resource_similarity.has_package_resources(paths_b or paths_a) else None
+        if not paths_a:
+            info = resource_similarity.compute_package_resources_diff([], paths_b)
+            info['status'] = 'added'
+            return info
+        if not paths_b:
+            info = resource_similarity.compute_package_resources_diff(paths_a, [])
+            info['status'] = 'removed'
+            return info
         if pkg not in apk_changed_pkgs:
-            return 1.0 if resource_similarity.has_package_resources(paths_b) else None
-        return resource_similarity.compute_package_resources_similarity(paths_a, paths_b)
+            has_res = resource_similarity.has_package_resources(paths_b)
+            return {
+                'status': 'unchanged',
+                'similarity': 1.0 if has_res else None,
+                'arsc_similarity': None,
+                'files_similarity': 1.0 if has_res else None,
+                'files_total': 0,
+                'files_unchanged': 0,
+                'files': [],
+            }
+        info = resource_similarity.compute_package_resources_diff(paths_a, paths_b)
+        info['status'] = 'changed'
+        return info
 
     sim_map = {}
+    pkg_diffs = {}
     total_res = len(all_apk_pkgs)
     done_res = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
@@ -2412,15 +2432,17 @@ def compute_all_resources_similarity(components_result, baseline, candidate, wor
         for future in as_completed(futures):
             pkg = futures[future]
             try:
-                sim = future.result()
+                info = future.result()
             except Exception:
-                sim = None
-            if sim is not None:
-                sim_map[pkg] = sim
+                info = None
+            if info is not None:
+                pkg_diffs[pkg] = info
+                if info.get('similarity') is not None:
+                    sim_map[pkg] = info['similarity']
             done_res += 1
             if progress_cb is not None:
-                progress_cb(done_res, total_res, f'Resources similarity: {pkg}')
-    return sim_map, pkg_status_map
+                progress_cb(done_res, total_res, f'Resources diff: {pkg}')
+    return sim_map, pkg_status_map, pkg_diffs
 
 
 def collect_attack_surface_tags(baseline, candidate):
@@ -2829,8 +2851,14 @@ def main(argv=None):
     components_result = diff_components(baseline, candidate, args.workers, progress_cb=progress)
     services_result = diff_services(baseline, candidate)
 
-    resources_sim_map, apk_pkg_status = compute_all_resources_similarity(
+    resources_sim_map, apk_pkg_status, pkg_resource_diffs = compute_all_resources_similarity(
         components_result, baseline, candidate, args.workers, progress_cb=progress)
+    resource_diff_path = candidate / 'resource_diff.db'
+    resource_diff_summary = resource_diff_db.write_resource_diff_db(
+        baseline, candidate, resource_diff_path, pkg_resource_diffs)
+    sys_cfg_diff_path = candidate / 'system_config.diff'
+    sys_cfg_summary = system_config_diff.build_system_config_diff(
+        baseline, candidate, sys_cfg_diff_path)
     comp_tags, binder_tags, comp_eps, binder_eps = collect_attack_surface_tags(
         baseline, candidate)
     dex_diff_path = candidate / 'dex_diff.db'
@@ -2938,6 +2966,15 @@ def main(argv=None):
               f'methods={dex_diff_summary["methods_written"]}, '
               f'fields={dex_diff_summary["fields_written"]}, '
               f'inline_classes={dex_diff_summary["inline_classes_written"]})')
+        print(f'  resource diff db: {resource_diff_path} '
+              f'(packages={resource_diff_summary["packages"]}, '
+              f'changed={resource_diff_summary["changed_packages"]}, '
+              f'files={resource_diff_summary["resource_files_written"]})')
+        print(f'  system config diff: {sys_cfg_diff_path} '
+              f'(+{sys_cfg_summary["files_added"]} / '
+              f'-{sys_cfg_summary["files_removed"]} / '
+              f'~{sys_cfg_summary["files_changed"]} files, '
+              f'{sys_cfg_summary["total_lines"]} lines)')
         print(f'  wrote: {output}')
 
     return 0
