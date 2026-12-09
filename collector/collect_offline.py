@@ -200,10 +200,73 @@ def resolve_partition_roots(rom_root):
             if nested.is_dir() and ((nested / 'framework').is_dir() or (nested / 'etc').is_dir()):
                 cand = nested
         found[part] = cand
+    # Fallback: vendor/odm when no standalone odm/ partition exists
+    if 'odm' not in found and 'vendor' in found and (found['vendor'] / 'odm').is_dir():
+        found['odm'] = found['vendor'] / 'odm'
     # Also support passing a single system partition directory directly
     if not found and ((rom_root / 'framework').is_dir() or (rom_root / 'app').is_dir()):
         found['system'] = rom_root
     return found
+
+
+def _read_apex_manifest_name(apex_dir):
+    """Extract canonical APEX module name from apex_manifest.json or apex_manifest.pb."""
+    json_path = apex_dir / 'apex_manifest.json'
+    if json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text(encoding='utf-8', errors='replace'))
+            name = (data.get('name') or '').strip()
+            if name:
+                return name
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+    pb_path = apex_dir / 'apex_manifest.pb'
+    if pb_path.is_file():
+        try:
+            buf = pb_path.read_bytes()
+            pos = 0
+            n = len(buf)
+            while pos < n:
+                # Decode protobuf tag varint
+                tag = 0
+                shift = 0
+                while pos < n:
+                    b = buf[pos]
+                    pos += 1
+                    tag |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                field_num = tag >> 3
+                wire_type = tag & 0x07
+                if wire_type == 0:  # varint
+                    while pos < n and (buf[pos] & 0x80):
+                        pos += 1
+                    pos += 1
+                elif wire_type == 2:  # length-delimited
+                    length = 0
+                    shift = 0
+                    while pos < n:
+                        b = buf[pos]
+                        pos += 1
+                        length |= (b & 0x7F) << shift
+                        if not (b & 0x80):
+                            break
+                        shift += 7
+                    if field_num == 1 and pos + length <= n:
+                        name = buf[pos:pos + length].decode('utf-8', errors='replace').strip()
+                        if name:
+                            return name
+                    pos += length
+                elif wire_type == 1:
+                    pos += 8
+                elif wire_type == 5:
+                    pos += 4
+                else:
+                    break
+        except OSError:
+            pass
+    return None
 
 
 def collect_packages(part_roots, workspace, force_copy=False):
@@ -232,7 +295,7 @@ def collect_packages(part_roots, workspace, force_copy=False):
     if fw_count > 0:
         index_rows.append(('android', '/system/framework/framework-res.apk', ''))
 
-    # 2. App / priv-app APKs across all partitions
+    # 2. App / priv-app APKs across all partitions and unpacked APEX modules
     apk_entries = []
     for part in PARTITIONS:
         p_root = part_roots.get(part)
@@ -250,11 +313,30 @@ def collect_packages(part_roots, workspace, force_copy=False):
                     and not (Path(root) / f).is_symlink()
                 )
                 if apks:
-                    apk_entries.append((part, Path(root), apks))
+                    apk_entries.append((part, p_root, Path(root), apks))
+
+    apex_dir = workspace / 'apex'
+    if apex_dir.is_dir():
+        for apex_mod in sorted(apex_dir.iterdir()):
+            if not apex_mod.is_dir() or apex_mod.is_symlink():
+                continue
+            for sub in ('priv-app', 'app'):
+                base_dir = apex_mod / sub
+                if not base_dir.is_dir():
+                    continue
+                for root, dirs, files in os.walk(base_dir, followlinks=False):
+                    dirs.sort()
+                    apks = sorted(
+                        Path(root) / f for f in files
+                        if f.endswith('.apk') and 'auto_generated_rro' not in f
+                        and not (Path(root) / f).is_symlink()
+                    )
+                    if apks:
+                        apk_entries.append(('apex', apex_dir, Path(root), apks))
 
     seen_pkgs = {'android'}
     total = len(apk_entries)
-    for idx, (part, app_dir, apks) in enumerate(apk_entries, 1):
+    for idx, (part, rel_base, app_dir, apks) in enumerate(apk_entries, 1):
         # Prefer base.apk or directory-named APK to read package name
         primary = apks[0]
         for cand in apks:
@@ -269,7 +351,7 @@ def collect_packages(part_roots, workspace, force_copy=False):
             _place_file(apk, pkg_dir / apk.name, force_copy=force_copy)
         if pkg not in seen_pkgs:
             seen_pkgs.add(pkg)
-            rel_remote = '/' + part + '/' + primary.relative_to(part_roots[part]).as_posix()
+            rel_remote = '/' + part + '/' + primary.relative_to(rel_base).as_posix()
             index_rows.append((pkg, rel_remote, ''))
         show_progress(idx, total, f'Collect offline package: {pkg}')
 
@@ -337,15 +419,14 @@ def _unpack_apex_archive(apex_file, dst_dir):
     with tempfile.TemporaryDirectory(prefix='ase_apex_') as tmp:
         tmp_path = Path(tmp)
         outer_zip = apex_file
-        if apex_file.suffix.lower() == '.capex':
-            try:
-                with zipfile.ZipFile(apex_file, 'r') as zf:
-                    if 'original_apex' in zf.namelist():
-                        inner = tmp_path / 'original_apex'
-                        inner.write_bytes(zf.read('original_apex'))
-                        outer_zip = inner
-            except (OSError, zipfile.BadZipFile):
-                return False
+        try:
+            with zipfile.ZipFile(apex_file, 'r') as zf:
+                if 'original_apex' in zf.namelist():
+                    inner = tmp_path / 'original_apex'
+                    inner.write_bytes(zf.read('original_apex'))
+                    outer_zip = inner
+        except (OSError, zipfile.BadZipFile):
+            return False
         try:
             with zipfile.ZipFile(outer_zip, 'r') as zf:
                 for member in ('apex_manifest.pb', 'apex_manifest.json'):
@@ -390,19 +471,27 @@ def collect_apexes(part_roots, rom_root, workspace, force_copy=False):
     seen = set()
     rows = []
     total = len(items)
-    for idx, (name, part, rel_base, entry, kind) in enumerate(items, 1):
+    for idx, (fallback_name, part, rel_base, entry, kind) in enumerate(items, 1):
+        tmp_dst = apex_root / f'.unpack_{idx}_{fallback_name}'
+        if kind == 'dir':
+            _copy_tree(entry, tmp_dst, force_copy=force_copy)
+            name = fallback_name
+        else:
+            if not _unpack_apex_archive(entry, tmp_dst):
+                logger.warning('Failed to unpack APEX archive, skipping: %s', entry)
+                if tmp_dst.is_dir():
+                    shutil.rmtree(tmp_dst, ignore_errors=True)
+                continue
+            # Match `pm list packages --apex-only` package name (from archive AndroidManifest.xml)
+            name = extract_apk_package_name(entry) or _read_apex_manifest_name(tmp_dst) or fallback_name
         if name in seen:
+            shutil.rmtree(tmp_dst, ignore_errors=True)
             continue
         seen.add(name)
         dst = apex_root / name
-        if kind == 'dir':
-            _copy_tree(entry, dst, force_copy=force_copy)
-        else:
-            if not _unpack_apex_archive(entry, dst):
-                logger.warning('Failed to unpack APEX archive, skipping: %s', entry)
-                if dst.is_dir() and not any(dst.iterdir()):
-                    dst.rmdir()
-                continue
+        if dst.exists():
+            shutil.rmtree(dst, ignore_errors=True)
+        tmp_dst.rename(dst)
         rel_remote = '/' + entry.relative_to(rel_base).as_posix()
         if part != 'apex':
             rel_remote = '/' + part + rel_remote
@@ -515,9 +604,9 @@ def main(argv=None):
     workspace.mkdir(parents=True, exist_ok=True)
     logger.info('Offline ROM collector: partitions=%s -> %s', sorted(part_roots), workspace)
 
+    apex_cnt = collect_apexes(part_roots, rom_root, workspace, force_copy=args.copy)
     pkg_cnt = collect_packages(part_roots, workspace, force_copy=args.copy)
     ov_cnt = collect_overlays(part_roots, workspace, force_copy=args.copy)
-    apex_cnt = collect_apexes(part_roots, rom_root, workspace, force_copy=args.copy)
     collect_binaries_and_configs(part_roots, workspace, force_copy=args.copy)
     props = collect_static_getprop(part_roots, workspace)
     meta = write_offline_metadata(workspace, rom_root, part_roots, props)
