@@ -105,7 +105,8 @@ flowchart TD
 - 自动检测 adb 设备、按需触发 `java_analyzer` JAR 构建，保证开箱即用。
 
 ### 4.2 采集与探测：`collector`
-- **固件采集（`collect.py`）**：通过 `adb` 拉取包、APEX、各分区二进制、init、SELinux、权限及运行态元数据；对非 root 设备自动容错跳过无权限路径，并记录完整 `adb pull` 错误详情；支持 `-s`/`-3`/`--apex-only`/`--probe-only`。
+- **真机采集（`collect.py`）**：通过 `adb` 拉取包、APEX、各分区二进制、init、SELinux、权限及运行态元数据；对非 root 设备自动容错跳过无权限路径，并记录完整 `adb pull` 错误详情；支持 `-s`/`-3`/`--apex-only`/`--probe-only`；完成后写入 `metadata.json`（`source: "device"`）。
+- **离线 ROM 目录树采集（`collect_offline.py` / `./run.sh <ws> --from-rom <rom_dir>`）**：面向固件功能 diff 场景，纯 Python 扫描解包后的分区目录树（自动识别 `system/system` SAR 结构），基于二进制 AXML 解析 APK 真实包名，使用硬链接（跨盘自动降级拷贝、不建软链）整理 `packages/`、`overlay/`、`apex/`（支持 `.apex`/`.capex` 解包）、各分区 `bin/lib/lib64/etc` 与静态 `getprop.txt`，写入 `metadata.json`（`source: "offline_rom"`、`capabilities.binder_probe: false`），便于下游漏洞扫描器与固件 diff 按需硬隔离。
 - **APK 按需构建与探针调用**：仓库不跟踪 `app-release.apk`，源码更新或缺失时自动调用 Gradle 构建并 `adb install -r -g`，随后通过 `content query` 查询 `BinderProber` 生成 `accessible_services.txt`。探针缺失时平滑降级为纯静态模式。
 
 ### 4.3 Java 静态分析与类差异引擎：`java_analyzer`

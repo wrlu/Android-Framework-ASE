@@ -2,17 +2,24 @@
 
 固件采集与实机 Binder 可达性探测模块，是 ASE 全流程的第一阶段。
 
-- 通过 adb 将设备固件（APK / APEX / 二进制 / SELinux / init 等）与运行元数据 dump 到目标目录；
-- 自动构建、安装 **AttackSurfaceExplorer** release APK，调用其 `BinderProber` 生成 `accessible_services.txt`；
-- 为后续 `java_analyzer`、`native_analyzer`、`post_analyzer` 提供统一输入。
+- 通过 adb 将设备固件（APK / APEX / 二进制 / SELinux / init 等）与运行元数据 dump 到目标目录（`collect.py`）；
+- 支持离线模式：从已解包的 ROM 分区目录树（`system`/`vendor`/`system_ext`/`product`/`odm`）直接构建标准 ASE workspace（`collect_offline.py`）；
+- 自动构建、安装 **AttackSurfaceExplorer** release APK，调用其 `BinderProber` 生成 `accessible_services.txt`（仅真机模式）；
+- 两种模式均在输出目录写入 `metadata.json`（`source: "device"` vs `"offline_rom"`），用于向 `run.sh`、`diff_analyzer` 及下游系统做硬隔离。
 
 ---
 
 ## 使用
 
 ```bash
+# 真机采集
 cd collector
 python3 collect.py -o <output_dir> [-d <device_serial>] [-s | -3]
+
+# 离线 ROM 目录树采集（面向固件功能 diff，无真机探针）
+python3 collect_offline.py <unpacked_rom_dir> -o <output_dir> [--copy]
+# 或通过根目录一键执行离线采集 + 静态分析 + dex_index.db 导出
+./run.sh <output_dir> --from-rom <unpacked_rom_dir>
 ```
 
 | 参数 | 说明 |
@@ -40,6 +47,7 @@ python3 collect.py -o <output_dir> [-d <device_serial>] [-s | -3]
 | init 脚本 | `init/`（链接到各分区 `etc/init`） |
 | SELinux / 权限策略 | `selinux/`、`permissions/` |
 | 运行元数据 | `getprop.txt`、`lshal.txt`、`service_list.txt`、`accessible_services.txt`、`netstat.txt`、`settings_*.txt` |
+| 来源隔离元数据 | `metadata.json`（`source: "device"` 或 `"offline_rom"` 及 `capabilities` 标记；供下游漏洞扫描器默认禁用离线 dump，同时放行固件功能 diff） |
 
 采集完成后，`packages/` 下会按包名保存 APK；`apex/` 保存 APEX 容器内容，并生成 `apex_index.csv` 记录包名与挂载路径。
 

@@ -2864,6 +2864,19 @@ def write_json(path, data):
     os.replace(temporary, path)
 
 
+_OFFLINE_ALLOWED_MISSING = frozenset((
+    'service_list.txt',
+    'accessible_services.txt',
+    'permissions/permissions.txt',
+))
+
+
+def load_dump_metadata(dump):
+    """Load <dump>/metadata.json if present, else return None."""
+    data = load_json(dump / 'metadata.json')
+    return data if isinstance(data, dict) else None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='ase_diff',
@@ -2889,10 +2902,25 @@ def main(argv=None):
     output = Path(os.path.expanduser(args.output)).resolve() if args.output \
         else candidate / 'diff.json'
 
+    meta_a = load_dump_metadata(baseline)
+    meta_b = load_dump_metadata(candidate)
+    source_a = (meta_a or {}).get('source')
+    source_b = (meta_b or {}).get('source')
+    side_is_offline = {
+        'baseline': source_a == 'offline_rom',
+        'candidate': source_b == 'offline_rom',
+    }
+
+    files_info = {'baseline': str(baseline), 'candidate': str(candidate)}
+    if source_a:
+        files_info['baseline_source'] = source_a
+    if source_b:
+        files_info['candidate_source'] = source_b
+
     report = {
         'schema_version': 5,
         'generated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-        'files': {'baseline': str(baseline), 'candidate': str(candidate)},
+        'files': files_info,
     }
 
     dex_missing = []
@@ -2919,10 +2947,25 @@ def main(argv=None):
                             'artifact': 'permissions/permissions.txt',
                             'reason': 'file missing'})
 
-    if missing and not args.ignore_missing:
+    side_dumps = {'baseline': baseline, 'candidate': candidate}
+    blocking_missing = [
+        item for item in missing
+        if not (
+            side_is_offline.get(item.get('side'))
+            and (
+                item.get('artifact') in _OFFLINE_ALLOWED_MISSING
+                or (
+                    item.get('artifact') == 'apex'
+                    and item.get('reason') == 'directory is empty'
+                    and not load_apex_index(side_dumps[item['side']])
+                )
+            )
+        )
+    ]
+    if blocking_missing and not args.ignore_missing:
         print('error: missing ASE artifacts, aborting '
               '(use --ignore-missing to continue):', file=sys.stderr)
-        for item in missing:
+        for item in blocking_missing:
             print(f"  {item['side']}: {item['section']}: "
                   f"{item['artifact']} ({item['reason']})", file=sys.stderr)
         return 2

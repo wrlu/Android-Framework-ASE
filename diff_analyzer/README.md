@@ -47,6 +47,7 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump> --ignore-missing
 ### 缺失产物策略
 
 - **`dex_index.db` 为强依赖**：任一侧缺失或为空时直接报错退出（exit 2）并提示先执行 `./run.sh <dump> --dex-export`，**不能通过 `--ignore-missing` 跳过**（避免将缺失索引误判为方法体未变）。
+- **离线 dump 隔离（`metadata.json`）**：若任一侧 `<dump>/metadata.json` 标记 `source == "offline_rom"`，`diff.py` 自动放宽仅运行态产物（`service_list.txt`、`accessible_services.txt`、`permissions/permissions.txt`）的缺失检查（仍对 `dex_index.db`、`all_comp.json` 等静态产物保持强校验），并在 `diff.json` 的 `files` 中透传 `baseline_source` / `candidate_source`。
 - 其他产物缺失时默认同样报错退出（exit 2），避免把“没跑分析”误判为“组件/接口全删”：
 
 - 空文件按缺失处理；

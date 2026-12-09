@@ -8,6 +8,7 @@ import logging
 import subprocess
 import xml.etree.ElementTree as ET
 from collections import namedtuple
+from datetime import datetime
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 logger = logging.getLogger('collect')
@@ -701,6 +702,28 @@ def dump_init_scripts(device, workspace):
                        os.path.join(init_dir, name))
 
 
+def write_metadata(workspace, device, binder_probe=False, runtime_metadata=True):
+    """Atomically write <workspace>/metadata.json identifying this dump as a real-device dump."""
+    meta_path = os.path.join(workspace, 'metadata.json')
+    meta = {
+        'schema_version': 1,
+        'source': 'device',
+        'created_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+        'capabilities': {
+            'runtime_metadata': bool(runtime_metadata),
+            'binder_probe': bool(binder_probe),
+            'static_analysis': True,
+            'firmware_diff': True,
+        },
+        'device_fingerprint': device.build_fingerprint if device is not None else '',
+    }
+    tmp_path = meta_path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+        f.write('\n')
+    os.replace(tmp_path, meta_path)
+
+
 def cleanup_tmp(device):
     device.shell('rm', '-rf', '/sdcard/.dump_android_script')
     device.shell('rm', '-rf', '/data/local/tmp/.dump_android_script')
@@ -745,6 +768,11 @@ def main():
     if args.probe_only:
         logger.info('[Probe] Run binder service probe only')
         probe_ok = dump_accessible_services(device, workspace, ase_apk)
+        write_metadata(
+            workspace, device,
+            binder_probe=probe_ok,
+            runtime_metadata=os.path.isfile(os.path.join(workspace, 'service_list.txt')),
+        )
         if not probe_ok:
             logger.error('Failed to obtain accessible_services.txt from AttackSurfaceExplorer. '
                          'Please ensure the device is unlocked and retry with: '
@@ -767,6 +795,7 @@ def main():
 
         if pkg_filter_mode == 2:
             logger.info('Third-party mode, skip apex/selinux/binaries dump.')
+            write_metadata(workspace, device, binder_probe=False, runtime_metadata=False)
             return
 
         dump_apexes(device, workspace)
@@ -781,6 +810,9 @@ def main():
         if not args.skip_probe:
             logger.info('[Task 5] Probe accessible binder services')
             probe_ok = dump_accessible_services(device, workspace, ase_apk)
+        else:
+            probe_ok = False
+        write_metadata(workspace, device, binder_probe=probe_ok, runtime_metadata=True)
     finally:
         cleanup_tmp(device)
 

@@ -42,6 +42,9 @@ Collector Options:
   -s, --system            Only dump system packages.
   -3, --third-party       Only dump third-party packages.
   --ase-apk <path>        Path to custom AttackSurfaceExplorer APK.
+  --from-rom <rom_dir>    Collect offline from an unpacked ROM directory tree
+                          (writes metadata.json with source="offline_rom",
+                          auto-enables --ignore-registered and skips post_analyzer).
 
 Analyzer Options:
   --ignore-registered     Do not filter by service_list.txt; output all discovered AIDL services.
@@ -69,7 +72,8 @@ WORKSPACE=""
 DEVICE_SERIAL=""
 PKG_FILTER=""
 ASE_APK=""
-COLLECT_MODE="full"       # full, probe_only, skip
+FROM_ROM=""
+COLLECT_MODE="full"       # full, probe_only, offline, skip
 ANALYSIS_MODE="full"      # full, collect_only
 IGNORE_REGISTERED=false
 SKIP_COMPONENTS=false
@@ -120,6 +124,11 @@ while [[ $# -gt 0 ]]; do
             ASE_APK="$2"
             shift 2
             ;;
+        --from-rom)
+            FROM_ROM="$2"
+            COLLECT_MODE="offline"
+            shift 2
+            ;;
         --ignore-registered)
             IGNORE_REGISTERED=true
             shift
@@ -163,7 +172,7 @@ if [ -z "$WORKSPACE" ]; then
     exit 1
 fi
 
-if [ "$DEX_EXPORT_FLAG" = true ] && [ "$ANALYZE_ONLY" = false ] && [ "$COLLECT_MODE" != "probe_only" ]; then
+if [ "$DEX_EXPORT_FLAG" = true ] && [ "$ANALYZE_ONLY" = false ] && [ "$COLLECT_MODE" != "probe_only" ] && [ "$COLLECT_MODE" != "offline" ]; then
     COLLECT_MODE="skip"
     SKIP_JAVA=true
     SKIP_NATIVE=true
@@ -178,6 +187,11 @@ elif [ "$ANALYSIS_MODE" = "collect_only" ] \
         || [ "$SKIP_COMPONENTS" = true ] || [ "$SKIP_JAVA" = true ] \
         || [ "$SKIP_NATIVE" = true ] || [ "$SKIP_POST" = true ]; then
     RUN_DEX_EXPORT="$DEX_EXPORT_FLAG"
+fi
+
+if [ "$COLLECT_MODE" = "offline" ]; then
+    IGNORE_REGISTERED=true
+    SKIP_POST=true
 fi
 
 mkdir -p "$WORKSPACE"
@@ -199,7 +213,12 @@ check_adb_device() {
 # ==============================================================================
 # Phase 1: Collector
 # ==============================================================================
-if [ "$COLLECT_MODE" != "skip" ]; then
+if [ "$COLLECT_MODE" = "offline" ]; then
+    echo -e "${GREEN}${BOLD}============================================================${NC}"
+    echo -e "${GREEN}${BOLD}[ASE] Phase 1/4: Offline ROM Collection (collect_offline)${NC}"
+    echo -e "${GREEN}${BOLD}============================================================${NC}"
+    "$PYTHON" "$SCRIPT_DIR/collector/collect_offline.py" "$FROM_ROM" -o "$WORKSPACE"
+elif [ "$COLLECT_MODE" != "skip" ]; then
     echo -e "${GREEN}${BOLD}============================================================${NC}"
     echo -e "${GREEN}${BOLD}[ASE] Phase 1/4: Firmware Collection (collector)${NC}"
     echo -e "${GREEN}${BOLD}============================================================${NC}"
@@ -252,6 +271,11 @@ if [ "$COLLECT_MODE" != "skip" ]; then
             exit 1
         fi
     fi
+fi
+
+if [ -f "$WORKSPACE/metadata.json" ] && grep -q '"source"[[:space:]]*:[[:space:]]*"offline_rom"' "$WORKSPACE/metadata.json"; then
+    IGNORE_REGISTERED=true
+    SKIP_POST=true
 fi
 
 if [ "$ANALYSIS_MODE" = "collect_only" ]; then
