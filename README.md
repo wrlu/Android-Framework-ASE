@@ -47,7 +47,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 
 | 模块 | 职责 | 文档 |
 |------|------|------|
-| `collector` | adb 采集固件与运行元数据；调用 BinderProber 生成 `accessible_services.txt` | [collector/README.md](collector/README.md) |
+| `collector` | 真机 adb 采集固件与运行元数据（`collect.py`，含 BinderProber），或从已解包 ROM 目录树离线采集（`collect_offline.py`）；均写入 `metadata.json` 隔离来源 | [collector/README.md](collector/README.md) |
 | `java_analyzer` | JADX/dexlib2 分析组件权限、Java AIDL，并导出全量 DEX 特征库 `dex_index.db` | [java_analyzer/README.md](java_analyzer/README.md) |
 | `native_analyzer` | 扫描 ELF 二进制，提取 Native AIDL、backend、so、onTransact | [native_analyzer/README.md](native_analyzer/README.md) |
 | `post_analyzer` | 对账实机可达服务与 Java/Native 结果，提取盲区服务 | [post_analyzer/README.md](post_analyzer/README.md) |
@@ -89,6 +89,10 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 
 # 只采集固件（跳过实机探针与离线分析）
 ./run.sh <workspace_dir> --collect-only
+
+# 从已解包的 ROM 分区目录树离线采集并运行全量静态分析 + DEX 特征库导出
+# （自动写入 metadata.json source="offline_rom"，自动开启 --ignore-registered 并跳过 post_analyzer）
+./run.sh <workspace_dir> --from-rom <unpacked_rom_dir>
 ```
 
 `run.sh`（Windows 下使用同参数的 `run.bat`）会自动检测设备、按需构建 Java Analyzer JAR，并依序执行各阶段。
@@ -100,6 +104,7 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 | `-d, --device <serial>` | 指定 adb 设备 |
 | `-s / -3` | 仅系统包 / 仅第三方应用 |
 | `--ase-apk <path>` | 指定 AttackSurfaceExplorer APK |
+| `--from-rom <rom_dir>` | 从已解包 ROM 分区目录树离线采集（调用 `collect_offline.py`，自动开启 `--ignore-registered` 并跳过 `post_analyzer`） |
 | `--ignore-registered` | 输出全部 AIDL，不按 `service_list.txt` 过滤 |
 | `--skip-components` / `--skip-java` / `--skip-native` / `--skip-post` | 跳过对应阶段 |
 
@@ -110,9 +115,13 @@ Android 固件攻击面分析工具，覆盖「固件采集 → 静态分析 →
 ## 分步执行
 
 ```bash
-# 1. 采集固件 + 实机可达性
+# 1. 采集固件 + 实机可达性（真机模式）
 cd collector
 python3 collect.py -o <workspace_dir>
+
+# 1（替代）. 从已解包 ROM 目录树离线采集（无真机，面向固件功能 diff）
+# cd collector
+# python3 collect_offline.py <unpacked_rom_dir> -o <workspace_dir> [--copy]
 
 # 2. Java 层分析
 cd ../java_analyzer
@@ -166,22 +175,25 @@ python3 diff_analyzer/diff.py <baseline_dump> <candidate_dump>
 
 ```text
 <workspace>/
-├── packages/                           # APK
+├── metadata.json                       # 来源隔离元数据（device / offline_rom 及能力标记）
+├── packages/                           # APK（含 system/system_ext/product/vendor/odm framework JAR）
 ├── apex/                               # APEX 模块
 ├── apex_index.csv                      # APEX 包名与挂载路径
 ├── system/lib64/、vendor/lib64/…       # 二进制
-├── service_list.txt                    # 已注册服务
-├── accessible_services.txt             # 实机可达服务
+├── service_list.txt                    # 已注册服务（仅真机）
+├── accessible_services.txt             # 实机可达服务（仅真机）
 ├── all_comp.json                       # 全量组件
 ├── accessible_comp.json                # 弱权限可达组件
 ├── service_aidl.txt                    # Java AIDL
-├── accessible_service_aidl.txt         # Java AIDL：可达子集
+├── accessible_service_aidl.txt         # Java AIDL：可达子集（仅真机）
 ├── native_aidl.txt                     # Native AIDL
-├── accessible_native_aidl.txt          # Native AIDL：可达子集
-├── unresolved_accessible_services.txt  # 盲区服务
+├── accessible_native_aidl.txt          # Native AIDL：可达子集（仅真机）
+├── unresolved_accessible_services.txt  # 盲区服务（仅真机）
 ├── dex_index.db                        # 全量 DEX 特征库（SQLite）
-├── dex_diff.db                         # 可选：全量包/类/函数相似度库（SQLite）
-└── diff.json                           # 可选：镜像差异
+├── dex_diff.db                         # 可选：全量包/类/函数/字段/内部类差异库（SQLite）
+├── resource_diff.db                    # 可选：逐文件 APK 资源与 XML 差异库（SQLite）
+├── system_config.diff                  # 可选：系统属性/Flag/XML 配置 unified diff
+└── diff.json                           # 可选：攻击面镜像差异
 ```
 
 ---

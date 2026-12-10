@@ -49,7 +49,24 @@ python3 collect_offline.py <unpacked_rom_dir> -o <output_dir> [--copy]
 | 运行元数据 | `getprop.txt`、`lshal.txt`、`service_list.txt`、`accessible_services.txt`、`netstat.txt`、`settings_*.txt` |
 | 来源隔离元数据 | `metadata.json`（`source: "device"` 或 `"offline_rom"` 及 `capabilities` 标记；供下游漏洞扫描器默认禁用离线 dump，同时放行固件功能 diff） |
 
-采集完成后，`packages/` 下会按包名保存 APK；`apex/` 保存 APEX 容器内容，并生成 `apex_index.csv` 记录包名与挂载路径。
+采集完成后，`packages/` 下会按包名保存 APK（`packages/android/` 包含 `system`/`system_ext`/`product`/`vendor`/`odm` 各分区 `framework/` 下的 `.jar`/`.apk`）；`apex/` 保存 APEX 容器内容，并生成 `apex_index.csv` 记录包名与挂载路径。
+
+---
+
+## 离线 ROM 采集（`collect_offline.py`）
+
+当没有真机、仅有已解包的刷机包 / ROM 分区目录树时，可使用 `collect_offline.py`（或根目录 `./run.sh <workspace> --from-rom <rom_dir>`）直接生成标准 ASE workspace，供静态分析与双固件功能 diff 使用。
+
+### 输入目录要求
+
+`<unpacked_rom_dir>` 需包含任意子集的分区目录：`system/`（自动识别 SAR 的 `system/system/` 布局）、`vendor/`（无独立 `odm/` 时自动回退识别 `vendor/odm/`）、`system_ext/`、`product/`、`odm/`，以及可选的顶层 `apex/`。
+
+### 采集能力与细节
+
+- **零额外拷贝开销**：默认使用硬链接（跨卷自动回退复制，可用 `--copy` 强制复制），不产生符号链接以兼容 `java_analyzer` / `native_analyzer`。
+- **APEX 自动解包与规范命名**：自动识别压缩 `.apex` / `.capex`（含 `original_apex`），调用宿主机 `7zz`/`7z`（ext4）或 `fsck.erofs`（erofs）解包 `apex_payload.img`，优先从 `.apex` 内 `AndroidManifest.xml` 提取规范包名（与真机 `pm list packages --apex-only` 对齐），并将解包后的 `apex/*/{priv-app,app}` APK 一并归档到 `packages/`。
+- **静态属性与配置**：合并各分区 `build.prop` 生成静态 `getprop.txt`，收集各分区 `bin`/`lib64`/`lib`/`etc` 及 `overlay/`。
+- **来源硬隔离（`metadata.json`）**：写入 `"source": "offline_rom"` 与 `"capabilities": {"runtime_metadata": false, "binder_probe": false, ...}`。离线 dump 不含 `service_list.txt`、`accessible_services.txt`、`permissions/permissions.txt` 等真机运行时产物；`run.sh` 会自动启用 `--ignore-registered` 并跳过 `post_analyzer`，`diff_analyzer/diff.py` 也会按侧放行离线侧的运行时缺失项。
 
 ---
 
