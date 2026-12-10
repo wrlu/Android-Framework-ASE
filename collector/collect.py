@@ -235,6 +235,26 @@ def dump_apk_folder(device, package, workspace):
         device.pull(apk_folder + '/' + filename, filename, cwd=dest_dir)
 
 
+def dump_extra_framework_jars(device, workspace):
+    """Pull shared framework JARs/APKs from non-system partitions into packages/android/."""
+    dest_dir = os.path.join(workspace, 'packages', 'android')
+    os.makedirs(dest_dir, exist_ok=True)
+    for part in ('system_ext', 'product', 'vendor', 'odm'):
+        fw_dir = f'/{part}/framework'
+        if not device.is_dir(fw_dir):
+            continue
+        file_list = device.shell('ls', '-1', fw_dir).decode('ascii', 'ignore').strip()
+        for filename in file_list.split('\n'):
+            filename = filename.strip()
+            if not filename or not filename.lower().endswith(('.jar', '.apk')):
+                continue
+            if 'auto_generated_rro' in filename:
+                continue
+            if os.path.exists(os.path.join(dest_dir, filename)):
+                continue
+            device.pull(f'{fw_dir}/{filename}', filename, cwd=dest_dir, warn=False)
+
+
 def get_apex_mount_info(device):
     """Parse active APEX mounts and apex-info-list.xml from device."""
     mounted_paths = set()
@@ -510,6 +530,8 @@ def dump_packages(device, workspace, pkg_filter_mode):
                 continue
             dump_apk_folder(device, package, workspace)
             show_progress(i + 1, total, 'Dump package binaries for ' + package['package_name'])
+    if pkg_filter_mode != 2:
+        dump_extra_framework_jars(device, workspace)
 
 
 def dump_apexes(device, workspace):
