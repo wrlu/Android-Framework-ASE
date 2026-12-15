@@ -674,6 +674,117 @@ def dump_accessible_services(device, workspace, ase_apk=None):
     return True
 
 
+def parse_dumpsys_component_states(text):
+    """Parse User 0 package disabled state and enabledComponents/disabledComponents from dumpsys package."""
+    packages = {}
+    in_packages_section = False
+    current_pkg = None
+    in_user_0 = False
+    section = None
+    section_indent = 0
+
+    pkg_re = re.compile(r'^\s+Package \[([^\]]+)\]')
+    user_re = re.compile(r'^\s+User (\d+):(.*)$')
+    enabled_re = re.compile(r'\benabled=(\d+)')
+
+    def ensure_entry(pkg):
+        return packages.setdefault(pkg, {
+            'app_disabled': False,
+            'disabled_components': set(),
+            'enabled_components': set(),
+        })
+
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
+
+        if indent == 0:
+            in_packages_section = (stripped == 'Packages:')
+            current_pkg = None
+            in_user_0 = False
+            section = None
+            continue
+
+        if not in_packages_section:
+            continue
+
+        m_pkg = pkg_re.match(line)
+        if m_pkg:
+            current_pkg = m_pkg.group(1).strip()
+            in_user_0 = False
+            section = None
+            continue
+
+        if current_pkg is None:
+            continue
+
+        m_user = user_re.match(line)
+        if m_user:
+            in_user_0 = (m_user.group(1) == '0')
+            section = None
+            if in_user_0:
+                m_en = enabled_re.search(m_user.group(2))
+                if m_en and m_en.group(1) in ('2', '3'):
+                    ensure_entry(current_pkg)['app_disabled'] = True
+            continue
+
+        if not in_user_0:
+            continue
+
+        if stripped == 'disabledComponents:':
+            section = 'disabled_components'
+            section_indent = indent
+            continue
+        if stripped == 'enabledComponents:':
+            section = 'enabled_components'
+            section_indent = indent
+            continue
+
+        if section is not None:
+            if indent > section_indent and ' ' not in stripped and ':' not in stripped:
+                ensure_entry(current_pkg)[section].add(stripped)
+            else:
+                section = None
+
+    result = {}
+    for pkg, info in sorted(packages.items()):
+        disabled = sorted(info['disabled_components'])
+        enabled = sorted(info['enabled_components'])
+        if info['app_disabled'] or disabled or enabled:
+            entry = {}
+            if info['app_disabled']:
+                entry['app_disabled'] = True
+            if disabled:
+                entry['disabled_components'] = disabled
+            if enabled:
+                entry['enabled_components'] = enabled
+            result[pkg] = entry
+    return result
+
+
+def dump_component_states(device, workspace):
+    """Dump User 0 runtime component enabled/disabled overrides to component_states.json."""
+    out = device.shell('dumpsys', 'package', 'packages').decode('utf-8', errors='replace')
+    if 'Package [' not in out:
+        out = device.shell('dumpsys', 'package').decode('utf-8', errors='replace')
+    if 'Package [' not in out:
+        return
+    pkgs = parse_dumpsys_component_states(out)
+    payload = {
+        'schema_version': 1,
+        'user': 0,
+        'packages': pkgs,
+    }
+    state_path = os.path.join(workspace, 'component_states.json')
+    tmp_path = state_path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write('\n')
+    os.replace(tmp_path, state_path)
+
+
 def run_metadata_commands(device, workspace):
     with open(os.path.join(workspace, 'service_list.txt'), 'wb') as f:
         f.write(device.shell_with_root('service', 'list'))
@@ -688,6 +799,7 @@ def run_metadata_commands(device, workspace):
     with open(os.path.join(perms_dir, 'permissions.txt'), 'wb') as f:
         f.write(device.shell('pm', 'list', 'permissions', '-f'))
     dump_permissions_policy_xml(device, workspace)
+    dump_component_states(device, workspace)
     for table in settings_table:
         with open(os.path.join(workspace, 'settings_' + table + '.txt'), 'wb') as f:
             f.write(device.shell('settings', 'list', table))

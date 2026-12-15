@@ -2,6 +2,9 @@ package net.wrlu.android.ase.components;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.reflect.TypeToken;
 import net.wrlu.android.ase.jadx.JadxInstance;
 import net.wrlu.android.ase.workspace.Workspace;
@@ -14,9 +17,12 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class ComponentAnalyzer {
     private static final Logger logger = LoggerFactory.getLogger(ComponentAnalyzer.class);
@@ -53,6 +59,7 @@ public class ComponentAnalyzer {
         for (PackageInfo info : baseData) {
             info.filename = toRelativePath(ws.getRoot(), info.filename);
         }
+        applyRuntimeComponentStates(ws, baseData);
         try (FileWriter fw = new FileWriter(allCompFile)) {
             GSON.toJson(baseData, fw);
         }
@@ -81,6 +88,115 @@ public class ComponentAnalyzer {
             }
         }
         return false;
+    }
+
+    private static final class PackageRuntimeState {
+        boolean appDisabled;
+        final Set<String> disabledComponents = new HashSet<>();
+        final Set<String> enabledComponents = new HashSet<>();
+    }
+
+    /**
+     * Apply runtime User 0 component enabled/disabled overrides from {@code component_states.json}
+     * (dumped from {@code dumpsys package} on real devices). Updates {@code component.enabled}
+     * in-place before writing {@code all_comp.json} and filtering {@code accessible_comp.json}.
+     */
+    private static void applyRuntimeComponentStates(Workspace ws, List<PackageInfo> baseData) {
+        File stateFile = ws.getOutputFile("component_states.json");
+        if (!stateFile.isFile()) {
+            return;
+        }
+        Map<String, PackageRuntimeState> stateMap = new HashMap<>();
+        try (FileReader fr = new FileReader(stateFile)) {
+            JsonElement rootEl = JsonParser.parseReader(fr);
+            if (rootEl == null || !rootEl.isJsonObject()) {
+                return;
+            }
+            JsonObject pkgsObj = rootEl.getAsJsonObject().getAsJsonObject("packages");
+            if (pkgsObj == null) {
+                return;
+            }
+            for (Map.Entry<String, JsonElement> entry : pkgsObj.entrySet()) {
+                if (!entry.getValue().isJsonObject()) continue;
+                String pkg = entry.getKey();
+                JsonObject obj = entry.getValue().getAsJsonObject();
+                PackageRuntimeState st = new PackageRuntimeState();
+                if (obj.has("app_disabled") && obj.get("app_disabled").isJsonPrimitive()) {
+                    st.appDisabled = obj.get("app_disabled").getAsBoolean();
+                }
+                if (obj.has("disabled_components") && obj.get("disabled_components").isJsonArray()) {
+                    for (JsonElement el : obj.getAsJsonArray("disabled_components")) {
+                        if (el.isJsonPrimitive()) {
+                            st.disabledComponents.add(normalizeComponentClass(el.getAsString(), pkg));
+                        }
+                    }
+                }
+                if (obj.has("enabled_components") && obj.get("enabled_components").isJsonArray()) {
+                    for (JsonElement el : obj.getAsJsonArray("enabled_components")) {
+                        if (el.isJsonPrimitive()) {
+                            st.enabledComponents.add(normalizeComponentClass(el.getAsString(), pkg));
+                        }
+                    }
+                }
+                stateMap.put(pkg, st);
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to read {}: {}", stateFile.getName(), e.getMessage());
+            return;
+        }
+        if (stateMap.isEmpty()) {
+            return;
+        }
+
+        int disabledApplied = 0;
+        int enabledApplied = 0;
+        for (PackageInfo info : baseData) {
+            if (info.packageName == null || info.components == null) continue;
+            PackageRuntimeState st = stateMap.get(info.packageName);
+            if (st == null) continue;
+            for (Component c : info.components) {
+                if (c == null || c.name == null) continue;
+                if (st.appDisabled) {
+                    if (!Boolean.FALSE.equals(c.enabled)) {
+                        c.enabled = Boolean.FALSE;
+                        disabledApplied++;
+                    }
+                    continue;
+                }
+                String cls = extractComponentClass(c.name, info.packageName);
+                if (st.disabledComponents.contains(cls)) {
+                    if (!Boolean.FALSE.equals(c.enabled)) {
+                        c.enabled = Boolean.FALSE;
+                        disabledApplied++;
+                    }
+                } else if (st.enabledComponents.contains(cls)) {
+                    if (!Boolean.TRUE.equals(c.enabled)) {
+                        c.enabled = Boolean.TRUE;
+                        enabledApplied++;
+                    }
+                }
+            }
+        }
+        if (disabledApplied > 0 || enabledApplied > 0) {
+            logger.info("Applied runtime component_states.json: disabled={}, enabled={}",
+                    disabledApplied, enabledApplied);
+        }
+    }
+
+    private static String extractComponentClass(String fullName, String packageName) {
+        int slash = fullName.indexOf('/');
+        String cls = slash >= 0 ? fullName.substring(slash + 1) : fullName;
+        String pkg = slash > 0 ? fullName.substring(0, slash) : packageName;
+        return normalizeComponentClass(cls, pkg);
+    }
+
+    private static String normalizeComponentClass(String cls, String packageName) {
+        if (cls == null || cls.isEmpty()) return "";
+        if (packageName != null && !packageName.isEmpty()) {
+            if (cls.startsWith(".")) return packageName + cls;
+            if (cls.indexOf('.') < 0) return packageName + "." + cls;
+        }
+        return cls;
     }
 
     /**
