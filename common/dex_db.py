@@ -41,8 +41,46 @@ def _chunks(seq, size=_CHUNK_SIZE):
         yield items[i:i + size]
 
 
-def _limit_sql(limit):
-    return f' LIMIT {int(limit)}' if limit is not None else ''
+def _paginate_sql(limit=None, offset=0):
+    off = int(offset) if offset is not None else 0
+    if off < 0:
+        raise ValueError('offset must be >= 0')
+    if limit is not None:
+        lim = int(limit)
+        if lim < 0:
+            raise ValueError('limit must be >= 0')
+        return f' LIMIT {lim} OFFSET {off}' if off > 0 else f' LIMIT {lim}'
+    if off > 0:
+        return f' LIMIT -1 OFFSET {off}'
+    return ''
+
+
+def fetch_page(query_fn, page=1, page_size=100, **kwargs):
+    """Fetch a single 1-based page from any paginated query method.
+
+    Uses the limit+1 technique to compute `has_more` without an extra COUNT(*) query.
+    Returns:
+        {'items': [...], 'page': int, 'page_size': int, 'offset': int,
+         'has_more': bool, 'next_offset': int | None}
+    """
+    page = int(page)
+    page_size = int(page_size)
+    if page < 1:
+        raise ValueError('page must be >= 1')
+    if page_size < 1:
+        raise ValueError('page_size must be >= 1')
+    offset = (page - 1) * page_size
+    rows = query_fn(limit=page_size + 1, _offset=offset, **kwargs)
+    has_more = len(rows) > page_size
+    items = rows[:page_size]
+    return {
+        'items': items,
+        'page': page,
+        'page_size': page_size,
+        'offset': offset,
+        'has_more': has_more,
+        'next_offset': offset + page_size if has_more else None,
+    }
 
 
 def to_dex_desc(class_name):
@@ -183,7 +221,7 @@ class DexIndexDB(_BaseReadOnlyDB):
 
     # ---- Containers & Packages ----
 
-    def list_containers(self, package=None, kind=None, limit=None):
+    def list_containers(self, package=None, kind=None, limit=None, _offset=0):
         clauses = []
         params = []
         if package is not None:
@@ -195,21 +233,21 @@ class DexIndexDB(_BaseReadOnlyDB):
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
         sql = (
             'SELECT id, rel_path, package, kind, sha256, size, dex_count, class_count '
-            f'FROM containers {where} ORDER BY id{_limit_sql(limit)}'
+            f'FROM containers {where} ORDER BY id{_paginate_sql(limit, _offset)}'
         )
         return [dict(row) for row in self.conn.execute(sql, params)]
 
-    def list_packages(self, kind=None, limit=None):
+    def list_packages(self, kind=None, limit=None, _offset=0):
         if kind is not None:
             rows = self.conn.execute(
                 'SELECT DISTINCT package FROM containers '
-                f'WHERE package IS NOT NULL AND kind = ? ORDER BY package{_limit_sql(limit)}',
+                f'WHERE package IS NOT NULL AND kind = ? ORDER BY package{_paginate_sql(limit, _offset)}',
                 (kind,),
             )
         else:
             rows = self.conn.execute(
                 'SELECT DISTINCT package FROM containers '
-                f'WHERE package IS NOT NULL ORDER BY package{_limit_sql(limit)}'
+                f'WHERE package IS NOT NULL ORDER BY package{_paginate_sql(limit, _offset)}'
             )
         return [row[0] for row in rows]
 
@@ -238,11 +276,11 @@ class DexIndexDB(_BaseReadOnlyDB):
             ).fetchone()
         return self._row_to_class(row) if row else None
 
-    def get_classes(self, class_name, limit=None):
+    def get_classes(self, class_name, limit=None, _offset=0):
         """Return all class dicts across all containers matching class_name."""
         desc = to_dex_desc(class_name)
         rows = self.conn.execute(
-            f'{self._CLASS_SELECT} WHERE c.desc = ? ORDER BY c.id{_limit_sql(limit)}', (desc,)
+            f'{self._CLASS_SELECT} WHERE c.desc = ? ORDER BY c.id{_paginate_sql(limit, _offset)}', (desc,)
         )
         return [self._row_to_class(row) for row in rows]
 
@@ -274,7 +312,7 @@ class DexIndexDB(_BaseReadOnlyDB):
         return {n: found.get(desc_map[n]) for n in names}
 
     def list_classes(self, package=None, container=None, prefix=None,
-                     obfuscated=None, limit=None):
+                     obfuscated=None, limit=None, _offset=0):
         clauses = []
         params = []
         if package is not None:
@@ -291,38 +329,34 @@ class DexIndexDB(_BaseReadOnlyDB):
             clauses.append('c.is_obfuscated = ?')
             params.append(1 if obfuscated else 0)
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
-            f'{self._CLASS_SELECT} {where} ORDER BY c.id{lim}', params
+            f'{self._CLASS_SELECT} {where} ORDER BY c.id{_paginate_sql(limit, _offset)}', params
         )
         return [self._row_to_class(row) for row in rows]
 
-    def find_classes_by_exact_hash(self, exact_hash, limit=None):
+    def find_classes_by_exact_hash(self, exact_hash, limit=None, _offset=0):
         blob = _hex_to_blob(exact_hash)
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
-            f'{self._CLASS_SELECT} WHERE c.exact_hash = ? ORDER BY c.id{lim}', (blob,)
+            f'{self._CLASS_SELECT} WHERE c.exact_hash = ? ORDER BY c.id{_paginate_sql(limit, _offset)}', (blob,)
         )
         return [self._row_to_class(row) for row in rows]
 
-    def find_classes_by_fuzzy_hash(self, fuzzy_hash, limit=None):
+    def find_classes_by_fuzzy_hash(self, fuzzy_hash, limit=None, _offset=0):
         blob = _hex_to_blob(fuzzy_hash)
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
-            f'{self._CLASS_SELECT} WHERE c.fuzzy_hash = ? ORDER BY c.id{lim}', (blob,)
+            f'{self._CLASS_SELECT} WHERE c.fuzzy_hash = ? ORDER BY c.id{_paginate_sql(limit, _offset)}', (blob,)
         )
         return [self._row_to_class(row) for row in rows]
 
-    def find_subclasses(self, super_class_name, package=None, limit=None):
+    def find_subclasses(self, super_class_name, package=None, limit=None, _offset=0):
         super_desc = to_dex_desc(super_class_name)
         clauses = ['c.super_desc = ?']
         params = [super_desc]
         if package is not None:
             clauses.append('ct.package = ?')
             params.append(package)
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
-            f'{self._CLASS_SELECT} WHERE {" AND ".join(clauses)} ORDER BY c.id{lim}',
+            f'{self._CLASS_SELECT} WHERE {" AND ".join(clauses)} ORDER BY c.id{_paginate_sql(limit, _offset)}',
             params,
         )
         return [self._row_to_class(row) for row in rows]
@@ -342,7 +376,7 @@ class DexIndexDB(_BaseReadOnlyDB):
             'simhash': _blob_to_hex(row['simhash']) if self._has_simhash else None,
         }
 
-    def get_methods(self, class_id_or_name, package=None, name=None, limit=None):
+    def get_methods(self, class_id_or_name, package=None, name=None, limit=None, _offset=0):
         cid = self._resolve_class_id(class_id_or_name, package=package)
         if cid is None:
             return []
@@ -354,12 +388,12 @@ class DexIndexDB(_BaseReadOnlyDB):
         if name is not None:
             rows = self.conn.execute(
                 f'SELECT {cols} FROM methods WHERE class_id = ? AND name = ? '
-                f'ORDER BY id{_limit_sql(limit)}',
+                f'ORDER BY id{_paginate_sql(limit, _offset)}',
                 (cid, name),
             )
         else:
             rows = self.conn.execute(
-                f'SELECT {cols} FROM methods WHERE class_id = ? ORDER BY id{_limit_sql(limit)}',
+                f'SELECT {cols} FROM methods WHERE class_id = ? ORDER BY id{_paginate_sql(limit, _offset)}',
                 (cid,),
             )
         return [self._row_to_method(row) for row in rows]
@@ -409,7 +443,7 @@ class DexIndexDB(_BaseReadOnlyDB):
             'value_hash': _blob_to_hex(row['value_hash']),
         }
 
-    def get_fields(self, class_id_or_name, package=None, name=None, limit=None):
+    def get_fields(self, class_id_or_name, package=None, name=None, limit=None, _offset=0):
         """Return fields for a class (requires dex_index.db schema v3+)."""
         if not self._has_fields:
             return []
@@ -419,13 +453,13 @@ class DexIndexDB(_BaseReadOnlyDB):
         if name is not None:
             rows = self.conn.execute(
                 'SELECT id, class_id, name, type_desc, access_flags, value_hash '
-                f'FROM fields WHERE class_id = ? AND name = ? ORDER BY id{_limit_sql(limit)}',
+                f'FROM fields WHERE class_id = ? AND name = ? ORDER BY id{_paginate_sql(limit, _offset)}',
                 (cid, name),
             )
         else:
             rows = self.conn.execute(
                 'SELECT id, class_id, name, type_desc, access_flags, value_hash '
-                f'FROM fields WHERE class_id = ? ORDER BY id{_limit_sql(limit)}',
+                f'FROM fields WHERE class_id = ? ORDER BY id{_paginate_sql(limit, _offset)}',
                 (cid,),
             )
         return [self._row_to_field(row) for row in rows]
@@ -459,13 +493,13 @@ class DexIndexDB(_BaseReadOnlyDB):
 
     # ---- Strings (inverted index) ----
 
-    def find_classes_by_string(self, text, limit=None):
+    def find_classes_by_string(self, text, limit=None, _offset=0):
         """Find classes referencing an exact string literal (len >= 6, non-numeric)."""
         str_hash = hashlib.sha1(text.encode('utf-8')).digest()
         rows = self.conn.execute(
             f'{self._CLASS_SELECT} '
             'JOIN class_strings cs ON cs.class_id = c.id '
-            f'WHERE cs.str_hash = ? ORDER BY c.id{_limit_sql(limit)}',
+            f'WHERE cs.str_hash = ? ORDER BY c.id{_paginate_sql(limit, _offset)}',
             (str_hash,),
         )
         return [self._row_to_class(row) for row in rows]
@@ -501,18 +535,19 @@ class DexIndexDB(_BaseReadOnlyDB):
                         bucket.append(cls_dict)
         return result
 
-    def get_class_string_hashes(self, class_id_or_name, package=None, limit=None):
+    def get_class_string_hashes(self, class_id_or_name, package=None, limit=None, _offset=0):
         cid = self._resolve_class_id(class_id_or_name, package=package)
         if cid is None:
             return []
         rows = self.conn.execute(
-            f'SELECT str_hash FROM class_strings WHERE class_id = ?{_limit_sql(limit)}', (cid,)
+            f'SELECT str_hash FROM class_strings WHERE class_id = ? '
+            f'ORDER BY str_hash{_paginate_sql(limit, _offset)}', (cid,)
         )
         return [_blob_to_hex(row[0]) for row in rows]
 
     # ---- Call Graph ----
 
-    def get_callees(self, class_id_or_name, package=None, limit=None):
+    def get_callees(self, class_id_or_name, package=None, limit=None, _offset=0):
         """Return sorted list of callee class descriptors called by this class."""
         cid = self._resolve_class_id(class_id_or_name, package=package)
         if cid is None:
@@ -520,12 +555,12 @@ class DexIndexDB(_BaseReadOnlyDB):
         rows = self.conn.execute(
             'SELECT s.desc FROM call_edges e '
             'JOIN symbols s ON e.callee_sym_id = s.id '
-            f'WHERE e.caller_class_id = ? ORDER BY s.desc{_limit_sql(limit)}',
+            f'WHERE e.caller_class_id = ? ORDER BY s.desc{_paginate_sql(limit, _offset)}',
             (cid,),
         )
         return [row[0] for row in rows]
 
-    def get_callers(self, class_name, package=None, limit=None):
+    def get_callers(self, class_name, package=None, limit=None, _offset=0):
         """Return class dicts that call class_name."""
         desc = to_dex_desc(class_name)
         sym = self.conn.execute('SELECT id FROM symbols WHERE desc = ?', (desc,)).fetchone()
@@ -536,16 +571,16 @@ class DexIndexDB(_BaseReadOnlyDB):
         if package is not None:
             clauses.append('ct.package = ?')
             params.append(package)
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
             f'{self._CLASS_SELECT} '
             'JOIN call_edges e ON e.caller_class_id = c.id '
-            f'WHERE {" AND ".join(clauses)} ORDER BY c.id{lim}',
+            f'WHERE {" AND ".join(clauses)} ORDER BY c.id{_paginate_sql(limit, _offset)}',
             params,
         )
         return [self._row_to_class(row) for row in rows]
 
-    def get_method_call_edges(self, class_id_or_name, package=None, caller_key=None, limit=None):
+    def get_method_call_edges(self, class_id_or_name, package=None, caller_key=None,
+                              limit=None, _offset=0):
         """Return intra-class / enclosing / superclass method call edges for a class."""
         if not self._has_method_call_edges:
             return []
@@ -555,13 +590,15 @@ class DexIndexDB(_BaseReadOnlyDB):
         if caller_key is not None:
             rows = self.conn.execute(
                 'SELECT caller_key, callee_class, callee_key '
-                f'FROM method_call_edges WHERE class_id = ? AND caller_key = ?{_limit_sql(limit)}',
+                'FROM method_call_edges WHERE class_id = ? AND caller_key = ? '
+                f'ORDER BY caller_key, callee_class, callee_key{_paginate_sql(limit, _offset)}',
                 (cid, caller_key),
             )
         else:
             rows = self.conn.execute(
                 'SELECT caller_key, callee_class, callee_key '
-                f'FROM method_call_edges WHERE class_id = ?{_limit_sql(limit)}',
+                'FROM method_call_edges WHERE class_id = ? '
+                f'ORDER BY caller_key, callee_class, callee_key{_paginate_sql(limit, _offset)}',
                 (cid,),
             )
         return [
@@ -573,7 +610,7 @@ class DexIndexDB(_BaseReadOnlyDB):
             for row in rows
         ]
 
-    def list_jsb_methods(self, package=None, class_name=None, limit=None):
+    def list_jsb_methods(self, package=None, class_name=None, limit=None, _offset=0):
         """List methods annotated with @android.webkit.JavascriptInterface."""
         if not self._has_jsb_methods:
             return []
@@ -591,7 +628,7 @@ class DexIndexDB(_BaseReadOnlyDB):
             'FROM jsb_methods j '
             'JOIN classes c ON j.class_id = c.id '
             'JOIN containers ct ON c.container_id = ct.id '
-            f'{where} ORDER BY ct.package, c.desc, j.name{_limit_sql(limit)}',
+            f'{where} ORDER BY ct.package, c.desc, j.name, j.proto{_paginate_sql(limit, _offset)}',
             params,
         )
         return [
@@ -702,7 +739,7 @@ class DexDiffDB(_BaseReadOnlyDB):
 
     def list_packages(self, status=None, kind=None, max_dex_similarity=None,
                       max_resources_similarity=None, order_by='dex_similarity',
-                      descending=False, limit=None):
+                      descending=False, limit=None, _offset=0):
         clauses = []
         params = []
         if status is not None:
@@ -728,10 +765,9 @@ class DexDiffDB(_BaseReadOnlyDB):
         col = allowed_orders.get(order_by, 'dex_similarity')
         direction = 'DESC' if descending else 'ASC'
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         sql = (
             f'SELECT * FROM packages {where} '
-            f'ORDER BY {col} IS NULL, {col} {direction}, name ASC{lim}'
+            f'ORDER BY {col} IS NULL, {col} {direction}, name ASC{_paginate_sql(limit, _offset)}'
         )
         return [dict(row) for row in self.conn.execute(sql, params)]
 
@@ -838,7 +874,7 @@ class DexDiffDB(_BaseReadOnlyDB):
                      min_similarity=None, only_components=False,
                      only_binder_impls=False, obfuscated=None,
                      desc_prefix=None, order_by='similarity',
-                     descending=False, limit=None):
+                     descending=False, limit=None, _offset=0):
         clauses = []
         params = []
         if package is not None:
@@ -873,9 +909,9 @@ class DexDiffDB(_BaseReadOnlyDB):
         col = allowed_orders.get(order_by, 'c.similarity')
         direction = 'DESC' if descending else 'ASC'
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
-            f'{self._CLASS_SELECT} {where} ORDER BY {col} {direction}, c.desc ASC{lim}',
+            f'{self._CLASS_SELECT} {where} '
+            f'ORDER BY {col} {direction}, c.desc ASC, c.id ASC{_paginate_sql(limit, _offset)}',
             params,
         )
         return [self._row_to_class(row) for row in rows]
@@ -891,7 +927,7 @@ class DexDiffDB(_BaseReadOnlyDB):
 
     def list_methods(self, class_id_or_name=None, package=None, status=None,
                      name=None, max_similarity=None, only_entrypoints=False,
-                     order_by='similarity', descending=False, limit=None):
+                     order_by='similarity', descending=False, limit=None, _offset=0):
         clauses = []
         params = []
         if class_id_or_name is not None:
@@ -924,10 +960,10 @@ class DexDiffDB(_BaseReadOnlyDB):
         col = allowed_orders.get(order_by, 'm.similarity')
         direction = 'DESC' if descending else 'ASC'
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
-        lim = f' LIMIT {int(limit)}' if limit is not None else ''
         rows = self.conn.execute(
             f'{self._METHOD_SELECT} {where} '
-            f'ORDER BY {col} IS NULL, {col} {direction}, m.name ASC{lim}',
+            f'ORDER BY {col} IS NULL, {col} {direction}, m.name ASC, m.id ASC'
+            f'{_paginate_sql(limit, _offset)}',
             params,
         )
         return [self._row_to_method(row) for row in rows]
@@ -984,7 +1020,7 @@ class DexDiffDB(_BaseReadOnlyDB):
         }
 
     def list_fields(self, class_id_or_name=None, package=None, status=None,
-                    name=None, only_static=False, limit=None):
+                    name=None, only_static=False, limit=None, _offset=0):
         """List changed/added/removed fields (requires dex_diff.db schema v2+)."""
         if not self._has_fields:
             return []
@@ -1010,7 +1046,8 @@ class DexDiffDB(_BaseReadOnlyDB):
             clauses.append('f.is_static = 1')
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
         rows = self.conn.execute(
-            f'{self._FIELD_SELECT} {where} ORDER BY p.name, c.desc, f.name{_limit_sql(limit)}',
+            f'{self._FIELD_SELECT} {where} '
+            f'ORDER BY p.name, c.desc, f.name, f.id{_paginate_sql(limit, _offset)}',
             params,
         )
         return [self._row_to_field(row) for row in rows]
@@ -1067,7 +1104,7 @@ class DexDiffDB(_BaseReadOnlyDB):
         }
 
     def list_inline_classes(self, class_id_or_name=None, package=None, status=None,
-                            only_anonymous=False, limit=None):
+                            only_anonymous=False, limit=None, _offset=0):
         """List changed/added/removed inner & anonymous classes folded under outer classes."""
         if not self._has_inlines:
             return []
@@ -1090,7 +1127,8 @@ class DexDiffDB(_BaseReadOnlyDB):
             clauses.append('ic.is_anonymous = 1')
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
         rows = self.conn.execute(
-            f'{self._INLINE_SELECT} {where} ORDER BY p.name, c.desc, ic.name{_limit_sql(limit)}',
+            f'{self._INLINE_SELECT} {where} '
+            f'ORDER BY p.name, c.desc, ic.name, ic.id{_paginate_sql(limit, _offset)}',
             params,
         )
         return [self._row_to_inline_class(row) for row in rows]
@@ -1233,7 +1271,8 @@ class ResourceDiffDB(_BaseReadOnlyDB):
         return dict(row) if row else None
 
     def list_packages(self, status=None, max_similarity=None,
-                      order_by='resources_similarity', descending=False, limit=None):
+                      order_by='resources_similarity', descending=False,
+                      limit=None, _offset=0):
         clauses = []
         params = []
         if status is not None:
@@ -1254,13 +1293,13 @@ class ResourceDiffDB(_BaseReadOnlyDB):
         where = f'WHERE {" AND ".join(clauses)}' if clauses else ''
         sql = (
             f'SELECT * FROM packages {where} '
-            f'ORDER BY {col} IS NULL, {col} {direction}, name ASC{_limit_sql(limit)}'
+            f'ORDER BY {col} IS NULL, {col} {direction}, name ASC{_paginate_sql(limit, _offset)}'
         )
         return [dict(row) for row in self.conn.execute(sql, params)]
 
     def list_files(self, package=None, status=None, kind=None, path_prefix=None,
                    max_similarity=None, order_by='similarity',
-                   descending=False, limit=None):
+                   descending=False, limit=None, _offset=0):
         clauses = []
         params = []
         if package is not None:
@@ -1289,6 +1328,7 @@ class ResourceDiffDB(_BaseReadOnlyDB):
         sql = (
             'SELECT f.*, p.name AS package '
             'FROM resource_files f JOIN packages p ON f.package_id = p.id '
-            f'{where} ORDER BY {col} IS NULL, {col} {direction}, f.path ASC{_limit_sql(limit)}'
+            f'{where} ORDER BY {col} IS NULL, {col} {direction}, f.path ASC, f.id ASC'
+            f'{_paginate_sql(limit, _offset)}'
         )
         return [dict(row) for row in self.conn.execute(sql, params)]

@@ -132,14 +132,17 @@ android.app.ILocaleManager.getApplicationLocales(java.lang.String, int):android.
 - Python 查询工具类：[common/dex_db.py](../common/dex_db.py) 中的 `DexIndexDB` 提供免 SQL 查询接口（支持按类名/包/哈希/字符串倒排/调用图检索）：
 
 ```python
-from common.dex_db import DexIndexDB
+from common.dex_db import DexIndexDB, fetch_page
 
 with DexIndexDB("<workspace_dir>") as idx:
     cls = idx.get_class("com.android.server.wm.ActivityTaskManagerService")
     methods = idx.get_methods(cls["id"])
-    hits = idx.find_classes_by_string("android.permission.DUMP", limit=20)
-    callers = idx.get_callers(cls["desc"], limit=20)
+    hits = fetch_page(idx.find_classes_by_string, page=1, page_size=20, text="android.permission.DUMP")
+    callers = fetch_page(idx.get_callers, page=1, page_size=50, class_name=cls["desc"])
+    # 返回 {"items": [...], "page": 1, "page_size": 50, "offset": 0, "has_more": ..., "next_offset": ...}
 ```
+
+所有列表与反查接口（`list_containers`/`list_packages`/`list_classes`/`get_classes`/`find_classes_by_*`/`find_subclasses`/`get_methods`/`get_fields`/`get_class_string_hashes`/`get_callees`/`get_callers`/`get_method_call_edges`/`list_jsb_methods`）均可直接搭配 `fetch_page()` 分页遍历。
 
 ---
 

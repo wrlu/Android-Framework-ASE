@@ -334,19 +334,26 @@ APK sha256 只在运行期用于判断包是否变化、跳过未变包的类检
 仓库提供零依赖只读封装 [common/dex_db.py](../common/dex_db.py)（`DexDiffDB`、`DexIndexDB` 与 `ResourceDiffDB`），支持直接传 dump 目录或 `.db` 文件路径、自动兼容 Java 类名与 DEX 描述符：
 
 ```python
-from common.dex_db import DexDiffDB, ResourceDiffDB
+from common.dex_db import DexDiffDB, ResourceDiffDB, fetch_page
 
 with DexDiffDB("<candidate_dump>") as db:
     pkgs = db.list_packages(status="changed", limit=10)
     cls = db.get_class_with_methods("com.android.server.healthconnect.HealthConnectServiceImpl")
     sim = db.get_class_similarity("com.example.UnchangedClass")  # 未出现返回 1.0
     hot = db.list_methods(only_entrypoints=True, status="changed", max_similarity=0.8, limit=20)
+
+    # 分页查询：使用 fetch_page()（1-based 页码，基于 limit+1 返回 has_more，无额外 COUNT(*)）
+    res = fetch_page(db.list_classes, page=1, page_size=50, package="android", status="changed")
+    # res = {"items": [...], "page": 1, "page_size": 50, "offset": 0, "has_more": True, "next_offset": 50}
+
     # 按需直接从双侧 APK/JAR 抽取变化类的明文字符串增删与字段字面量/初始化器差集
     pt = db.inspect_class_plaintext("com.android.server.notification.NotificationListenerStats")
 
 with ResourceDiffDB("<candidate_dump>") as rdb:
-    xmls = rdb.list_files(package="com.android.settings", kind="xml", status="changed", limit=20)
+    xmls = fetch_page(rdb.list_files, page=1, page_size=20, package="com.android.settings", kind="xml", status="changed")
 ```
+
+所有可能返回大量结果的列表/检索方法（`DexDiffDB` 的 `list_packages`/`list_classes`/`list_methods`/`list_fields`/`list_inline_classes`、`ResourceDiffDB` 的 `list_packages`/`list_files` 以及 `DexIndexDB` 的全部列表/反查方法）均支持配合 `fetch_page()` 分页查询（底层具备确定性 `ORDER BY` 排序）。
 
 ---
 
